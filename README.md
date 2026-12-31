@@ -25,3 +25,21 @@ Bug reports, reproducibility results, suggestions and improvements are welcome. 
 ## Licensing
 
 The repository-level license applies to original repository-level content. Each project retains its own applicable license and upstream notices. No model weights or private datasets are distributed.
+
+## Measured Inference Performance
+
+Benchmarks measured on an HP Z2 Mini G1a with AMD Ryzen AI Max+ PRO 395, Radeon 8060S and 128 GB unified memory, running Ubuntu and Gufo.
+
+- Model: Mistral NemoChonk Nano 95B-A7B
+- Quantization: UD-Q8_K_XL
+- MTP: Q8_0
+- Reasoning budget: 8,192 tokens
+
+| Context | Prefill (tok/s) | Decode (tok/s) | MTP acceptance |
+|---:|---:|---:|---:|
+| 32K | 360.77 | 55.80 | 72.52% |
+| 64K | 364.73 | 53.93 | 68.75% |
+| 128K | 359.43 | 49.93 | 56.46% |
+| 192K | 348.22 | 56.30 | 74.23% |
+
+These are measured results, not guaranteed performance. Actual throughput depends on hardware, runtime configuration, context length and workload.
