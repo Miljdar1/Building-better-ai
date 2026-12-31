@@ -1,0 +1,3887 @@
+diff --git a/src/models/nemochonk_nano/extension.cmake b/src/models/nemochonk_nano/extension.cmake
+index fbe7fdb4c8b63548ced4a1e6f6a4bf669166fda1..8edabaa6c504b0f1ffb27387904bc5e196793070 100644
+--- a/src/models/nemochonk_nano/extension.cmake
++++ b/src/models/nemochonk_nano/extension.cmake
+@@ -189,6 +189,14 @@ if(TARGET nemochonk_nano_stream_kernels_test)
+            COMMAND nemochonk_nano_stream_kernels_test)
+   set_tests_properties(nemochonk_nano.stream_kernels PROPERTIES
+     LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
++  add_test(NAME nemochonk_nano.bf16_projections
++           COMMAND nemochonk_nano_stream_kernels_test --bf16)
++  set_tests_properties(nemochonk_nano.bf16_projections PROPERTIES
++    LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
++  add_test(NAME nemochonk_nano.bf16_mtp
++           COMMAND nemochonk_nano_stream_kernels_test --bf16-mtp)
++  set_tests_properties(nemochonk_nano.bf16_mtp PROPERTIES
++    LABELS "gpu;hip;rdna35;nemochonk-nano;nemochonk-nano-gpu")
+   foreach(queues 1 2)
+     add_test(NAME nemochonk_nano.stream_queues_${queues}
+              COMMAND nemochonk_nano_stream_kernels_test --queues ${queues})
+diff --git a/src/models/nemochonk_nano/hip/nemochonk_draft_head.hip b/src/models/nemochonk_nano/hip/nemochonk_draft_head.hip
+index d70bf16952afca527075ebbd9e70651bd38879b1..d7f4dbe05fffd710a97209dbe6e2f31e2e86997f 100644
+--- a/src/models/nemochonk_nano/hip/nemochonk_draft_head.hip
++++ b/src/models/nemochonk_nano/hip/nemochonk_draft_head.hip
+@@ -6,6 +6,7 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
++#include <stdexcept>
+ 
+ namespace gufo::models::nemochonk::hipk {
+ 
+@@ -66,6 +67,78 @@ __global__ __launch_bounds__(256) void BuildSignKernel(
+     scale[row] = sum / static_cast<float>(kSignDims);
+ }
+ 
++__device__ inline float ReadBF16(std::uint16_t v) {
++  return __uint_as_float(static_cast<std::uint32_t>(v) << 16);
++}
++
++__global__ __launch_bounds__(256) void ColumnEnergyBF16Kernel(
++    const std::uint16_t* __restrict__ w, int n, int k,
++    float* __restrict__ energy) {
++  const int c = blockIdx.x * blockDim.x + threadIdx.x;
++  if (c >= k)
++    return;
++  float e = 0.0f;
++  for (int row = 0; row < n; row += 16) {
++    const float v = ReadBF16(w[static_cast<std::size_t>(row) * k + c]);
++    e = fmaf(v, v, e);
++  }
++  energy[c] = e;
++}
++
++__global__ __launch_bounds__(256) void BuildSignBF16Kernel(
++    const std::uint16_t* __restrict__ w, int n, int k,
++    const std::int32_t* __restrict__ dims,
++    std::uint32_t* __restrict__ bits, float* __restrict__ scale) {
++  const int lane = threadIdx.x % kWave;
++  const int row = blockIdx.x * (blockDim.x / kWave) + threadIdx.x / kWave;
++  if (row >= n)
++    return;
++  const auto* wr = w + static_cast<std::size_t>(row) * k;
++  float sum = 0.0f;
++  for (int word_index = lane; word_index < kSignDims / 32;
++       word_index += kWave) {
++    std::uint32_t word = 0;
++    float a = 0.0f;
++    for (int i = 0; i < 32; ++i) {
++      const float v = ReadBF16(wr[dims[word_index * 32 + i]]);
++      word |= (v >= 0.0f ? 1u : 0u) << i;
++      a += fabsf(v);
++    }
++    bits[static_cast<std::size_t>(word_index) * n + row] = word;
++    sum += a;
++  }
++  sum = WaveSum(sum);
++  if (lane == 0)
++    scale[row] = sum / static_cast<float>(kSignDims);
++}
++
++// One wave per selected vocabulary row; exact BF16-to-F32 conversion.
++__global__ __launch_bounds__(256) void GatherGemvBF16Kernel(
++    const std::uint16_t* __restrict__ w, int n, int k,
++    const std::int32_t* __restrict__ rows, int m,
++    const float* __restrict__ x, int ldx, float* __restrict__ y) {
++  const int lane = threadIdx.x % kWave;
++  const int j = blockIdx.x * (blockDim.x / kWave) + threadIdx.x / kWave;
++  if (j >= m)
++    return;
++  rows += static_cast<std::size_t>(blockIdx.y) * m;
++  x += static_cast<std::size_t>(blockIdx.y) * ldx;
++  y += static_cast<std::size_t>(blockIdx.y) * m;
++  const int row = rows[j];
++  if (row < 0 || row >= n) {
++    if (lane == 0)
++      y[j] = -INFINITY;
++    return;
++  }
++  const auto* wr = w + static_cast<std::size_t>(row) * k;
++  float acc = 0.0f;
++  for (int c = lane; c < k; c += kWave)
++    acc = fmaf(ReadBF16(wr[c]), x[c], acc);
++  acc = WaveSum(acc);
++  if (lane == 0)
++    y[j] = acc;
++}
++
+ constexpr int kSignThreads = 1024;
+ constexpr int kSignGroups = kSignDims / 4;  // 4-input groups of the table
+ 
+@@ -315,6 +388,35 @@ void BuildSignMatrix(hipStream_t s, const Q8Matrix& src,
+       src.qs, src.d, src.n, src.k, src.ldq, dims, bits, scale);
+ }
+ 
++void ColumnEnergy(hipStream_t s, const DenseMatrix& src, float* energy) {
++  if (!src.bf16 || !src.data || src.n <= 0 || src.k <= 0)
++    throw std::invalid_argument("nemochonk: BF16 column energy shape");
++  ColumnEnergyBF16Kernel<<<Blocks(src.k, 256), 256, 0, s>>>(
++      static_cast<const std::uint16_t*>(src.data), src.n, src.k, energy);
++}
++
++void BuildSignMatrix(hipStream_t s, const DenseMatrix& src,
++                     const std::int32_t* dims, std::uint32_t* bits,
++                     float* scale) {
++  if (!src.bf16 || !src.data || src.n <= 0 || src.k < kSignDims)
++    throw std::invalid_argument("nemochonk: BF16 sign head shape");
++  BuildSignBF16Kernel<<<Blocks(src.n, 256 / kWave), 256, 0, s>>>(
++      static_cast<const std::uint16_t*>(src.data), src.n, src.k, dims, bits,
++      scale);
++}
++
++void GatherGemvBF16Lanes(hipStream_t s, const DenseMatrix& w,
++                         const std::int32_t* rows, int m, const float* x,
++                         int ldx, int lanes, float* y) {
++  if (m <= 0 || lanes <= 0)
++    return;
++  if (!w.bf16 || !w.data || w.n <= 0 || w.k <= 0 ||
++      (lanes > 1 && ldx < w.k))
++    throw std::invalid_argument("nemochonk: BF16 gathered head shape");
++  GatherGemvBF16Kernel<<<dim3(Blocks(m, 256 / kWave), lanes), 256, 0, s>>>(
++      static_cast<const std::uint16_t*>(w.data), w.n, w.k, rows, m, x, ldx, y);
++}
++
+ int ChunkCount(int n) {
+   return static_cast<int>(Blocks(n, 2 * kSignThreads));
+ }
+diff --git a/src/models/nemochonk_nano/hip/nemochonk_draft_head.hpp b/src/models/nemochonk_nano/hip/nemochonk_draft_head.hpp
+index 94ca73806f4bd6ad5b0b02c77cd40aeda0d15b7a..2bd30abb2aac34b60fe8cfe4675da3f9563868b4 100644
+--- a/src/models/nemochonk_nano/hip/nemochonk_draft_head.hpp
++++ b/src/models/nemochonk_nano/hip/nemochonk_draft_head.hpp
+@@ -37,6 +37,15 @@ void BuildSignMatrix(hipStream_t s, const Q8Matrix& src,
+                      const std::int32_t* dims, std::uint32_t* bits,
+                      float* scale);
+ 
++/// Native BF16 versions of the draft shortlist index and rescoring.
++void ColumnEnergy(hipStream_t s, const DenseMatrix& src, float* energy);
++void BuildSignMatrix(hipStream_t s, const DenseMatrix& src,
++                     const std::int32_t* dims, std::uint32_t* bits,
++                     float* scale);
++void GatherGemvBF16Lanes(hipStream_t s, const DenseMatrix& w,
++                         const std::int32_t* rows, int m, const float* x,
++                         int ldx, int lanes, float* y);
++
+ /// Chunks of SignScoresChunkTop over n rows (2048 each).
+ int ChunkCount(int n);
+ 
+diff --git a/src/models/nemochonk_nano/hip/nemochonk_kernels.hip b/src/models/nemochonk_nano/hip/nemochonk_kernels.hip
+index b31d57a0681d981d6ceb30dcf7226c1cc294ab49..f59b1a36730976909d1ad0d9e1e475e542859f46 100644
+--- a/src/models/nemochonk_nano/hip/nemochonk_kernels.hip
++++ b/src/models/nemochonk_nano/hip/nemochonk_kernels.hip
+@@ -3,6 +3,11 @@
+ // row's result independent of the rows that share its launch.
+ #include <hip/hip_runtime.h>
+ 
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <tuple>
+ #include <cfloat>
+ #include <cmath>
+ #include <stdexcept>
+@@ -156,6 +161,88 @@ __global__ __launch_bounds__(256) void GemvDenseKernel(
+   }
+ }
+ 
++// Identical FMA and reduction order to GemvDenseKernel. Only loads differ.
++template<int kTokens>
++__global__ __launch_bounds__(256) void GemvPackedBF16Kernel(
++    PackedBF16Matrix w, int n, int k, const float* __restrict__ x,
++    int ldx, float* __restrict__ y, int ldy, int rows) {
++  const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
++  const int row = blockIdx.y * kGemvWaves + wave;
++  const int t0 = blockIdx.x * kTokens;
++  // As GemvQ8Rows': missing tokens repeat the last row, unstored.
++  const auto x_row = [&](int tt) {
++    return static_cast<std::size_t>(t0 + tt);
++  };
++  const int rr = min(row, n - 1);
++  __shared__ float4 sx[kTokens >= 3 ? kTokens : 1][2][kWave];
++  float acc[kTokens] = {};
++  for (int off0 = 0; off0 < k; off0 += 256) {
++    const int off = off0 + lane * 8;
++    if constexpr (kTokens >= 3) {
++      if (wave < kTokens && off < k) {
++        const float4* xp =
++            reinterpret_cast<const float4*>(x + x_row(wave) * ldx + off);
++        sx[wave][0][lane] = xp[0];
++        sx[wave][1][lane] = xp[1];
++      }
++      __syncthreads();
++    }
++    if (off < k) {
++      float wv[8];
++      const std::size_t index = static_cast<std::size_t>(rr) * k + off;
++      const unsigned base = w.base[index / 256];
++      if (base == 255u) {
++        const uint4 u = *reinterpret_cast<const uint4*>(
++            static_cast<const std::uint16_t*>(w.raw.data) + index);
++        const std::uint32_t uu[4] = {u.x, u.y, u.z, u.w};
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++          wv[2 * i] = __uint_as_float(uu[i] << 16);
++          wv[2 * i + 1] = __uint_as_float(uu[i] & 0xFFFF0000u);
++        }
++      } else {
++        const uint2 sm = *reinterpret_cast<const uint2*>(w.mantissa + index / 4);
++        const std::uint32_t ex = w.exponent[index / 8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++          const unsigned m = ((i < 4 ? sm.x : sm.y) >> ((i & 3) * 8)) & 255u;
++          const unsigned code = (ex >> (i * 4)) & 15u;
++          const unsigned e = code == 15u ? 0u : base + code;
++          const unsigned bits = ((m & 128u) << 8) | (e << 7) | (m & 127u);
++          wv[i] = __uint_as_float(bits << 16);
++        }
++      }
++#pragma unroll
++      for (int tt = 0; tt < kTokens; ++tt) {
++        float4 a, b;
++        if constexpr (kTokens >= 3) {
++          a = sx[tt][0][lane];
++          b = sx[tt][1][lane];
++        } else {
++          const float4* xp =
++              reinterpret_cast<const float4*>(x + x_row(tt) * ldx + off);
++          a = xp[0];
++          b = xp[1];
++        }
++        const float xv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
++        float s = acc[tt];
++#pragma unroll
++        for (int i = 0; i < 8; ++i)
++          s = fmaf(wv[i], xv[i], s);
++        acc[tt] = s;
++      }
++    }
++    if constexpr (kTokens >= 3)
++      __syncthreads();
++  }
++#pragma unroll
++  for (int tt = 0; tt < kTokens; ++tt) {
++    const float v = WaveSum(acc[tt]);
++    if (lane == 0 && row < n && t0 + tt < rows)
++      y[static_cast<std::size_t>(t0 + tt) * ldy + row] = v;
++  }
++}
++
+ using v8f = float __attribute__((ext_vector_type(8)));
+ 
+ // ---- elementwise and norms -----------------------------------------------
+@@ -175,6 +262,21 @@ __global__ __launch_bounds__(256) void EmbedQ8Kernel(
+   }
+ }
+ 
++__global__ __launch_bounds__(256) void EmbedBF16Kernel(
++    const std::uint16_t* __restrict__ w, int k,
++    const std::int32_t* __restrict__ ids, float* __restrict__ streams,
++    int copies) {
++  const std::size_t t = blockIdx.x;
++  const std::size_t row = static_cast<std::size_t>(ids[t]);
++  for (int i = threadIdx.x; i < k; i += blockDim.x) {
++    const float v = __uint_as_float(
++        static_cast<std::uint32_t>(w[row * k + i]) << 16);
++    float* dst = streams + t * copies * k;
++    for (int c = 0; c < copies; ++c)
++      dst[static_cast<std::size_t>(c) * k + i] = v;
++  }
++}
++
+ __global__ __launch_bounds__(256) void AddKernel(const float* __restrict__ a,
+                                                  const float* __restrict__ b,
+                                                  float* __restrict__ out,
+@@ -3387,6 +3489,378 @@ void GemvDense(hipStream_t s, const DenseMatrix& w, const float* x, int ldx,
+   }
+ }
+ 
++
++void GemvPackedBF16(hipStream_t s, const PackedBF16Matrix& w,
++                    const float* x, int ldx, float* y, int ldy, int rows) {
++  if (!w.raw.bf16 || !w.raw.data || !w.mantissa || !w.exponent || !w.base ||
++      !x || !y || w.raw.n <= 0 || w.raw.k <= 0 || w.raw.k % 256 != 0 ||
++      ldx < w.raw.k || ldx % 4 != 0 || ldy < w.raw.n || rows < 1 || rows > 7)
++    throw std::logic_error("nemochonk: packed BF16 benchmark dimensions");
++  const auto run = [&]<int T>() {
++    const dim3 grid(1, Blocks(w.raw.n, kGemvWaves));
++    GemvPackedBF16Kernel<T><<<grid, 256, 0, s>>>(
++        w, w.raw.n, w.raw.k, x, ldx, y, ldy, rows);
++  };
++  switch (rows) {
++    case 1: run.template operator()<1>(); break;
++    case 2: run.template operator()<2>(); break;
++    case 3: run.template operator()<3>(); break;
++    case 4: run.template operator()<4>(); break;
++    case 5: run.template operator()<5>(); break;
++    case 6: run.template operator()<6>(); break;
++    case 7: run.template operator()<7>(); break;
++  }
++}
++
++
++namespace {
++
++__device__ __forceinline__ float Bf16Relu2(float v) {
++  const float a = fmaxf(0.0f, 16.0f * tanhf(v / 16.0f));
++  return a * a;
++}
++
++__global__ void Bf16Relu2Kernel(
++    float* y, int n, int ldy, int rows) {
++  const std::size_t col =
++      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++
++  if (col >= static_cast<std::size_t>(n))
++    return;
++
++  for (std::size_t t = blockIdx.y;
++       t < static_cast<std::size_t>(rows); t += gridDim.y) {
++    auto& v = y[t * ldy + col];
++    v = Bf16Relu2(v);
++  }
++}
++
++// Correctness-first GPU path for unsupported activation/epilogue
++// combinations. BF16 weights remain unchanged.
++template<bool X16, bool Y16>
++__global__ __launch_bounds__(256) void Bf16ProjectKernel(
++    const std::uint16_t* w, int n, int k,
++    const void* x, int ldx, void* y, int ldy,
++    int rows, int ep) {
++
++  constexpr int wave_size = 32;
++  constexpr int waves = 8;
++
++  const int lane = threadIdx.x % wave_size;
++
++  const std::size_t row =
++      static_cast<std::size_t>(blockIdx.x) * waves +
++      threadIdx.x / wave_size;
++
++  if (row >= static_cast<std::size_t>(n))
++    return;
++
++  for (std::size_t t = blockIdx.y;
++       t < static_cast<std::size_t>(rows); t += gridDim.y) {
++
++    float acc = 0.0f;
++
++    for (int c = lane; c < k; c += wave_size) {
++      const auto bits =
++          static_cast<std::uint32_t>(w[row * k + c]) << 16;
++
++      const float weight = __uint_as_float(bits);
++      float activation;
++
++      if constexpr (X16)
++        activation = static_cast<float>(
++            static_cast<const _Float16*>(x)[t * ldx + c]);
++      else
++        activation = static_cast<const float*>(x)[t * ldx + c];
++
++      acc = fmaf(weight, activation, acc);
++    }
++
++    for (int delta = 16; delta > 0; delta >>= 1)
++      acc += __shfl_down(acc, delta, wave_size);
++
++    if (lane == 0) {
++      const std::size_t idx = t * ldy + row;
++
++      if (ep == static_cast<int>(Epilogue::kRelu2))
++        acc = Bf16Relu2(acc);
++
++      if constexpr (Y16) {
++        auto* dst = static_cast<_Float16*>(y);
++
++        if (ep == static_cast<int>(Epilogue::kAdd))
++          acc += static_cast<float>(dst[idx]);
++
++        dst[idx] = static_cast<_Float16>(acc);
++      } else {
++        auto* dst = static_cast<float*>(y);
++
++        if (ep == static_cast<int>(Epilogue::kAdd))
++          acc += dst[idx];
++
++        dst[idx] = acc;
++      }
++    }
++  }
++}
++
++}  // namespace
++
++namespace {
++
++// Diagnostic only: count exact zero columns across all rows of a decode
++// batch, and non-finite inputs. No activation or output is modified.
++__global__ void Bf16DensityKernel(const float* x, int ldx, int n, int k,
++                                  int rows) {
++  __shared__ unsigned zeros[256];
++  __shared__ unsigned columns[256];
++  __shared__ unsigned nonfinite[256];
++  const unsigned tid = threadIdx.x;
++  unsigned z = 0, c = 0, bad = 0;
++  for (int j = static_cast<int>(tid); j < k; j += 256) {
++    bool all_zero = true;
++    for (int t = 0; t < rows; ++t) {
++      const float v = x[static_cast<std::size_t>(t) * ldx + j];
++      const unsigned bits = __float_as_uint(v) & 0x7fffffffu;
++      const bool zero = bits == 0;
++      z += zero;
++      bad += bits >= 0x7f800000u;
++      all_zero &= zero;
++    }
++    c += all_zero;
++  }
++  zeros[tid] = z;
++  columns[tid] = c;
++  nonfinite[tid] = bad;
++  __syncthreads();
++  for (unsigned step = 128; step; step >>= 1) {
++    if (tid < step) {
++      zeros[tid] += zeros[tid + step];
++      columns[tid] += columns[tid + step];
++      nonfinite[tid] += nonfinite[tid + step];
++    }
++    __syncthreads();
++  }
++  if (tid == 0)
++    printf("BF16_DENSITY n=%d k=%d rows=%d zeros=%u skipped_cols=%u nonfinite=%u\n",
++           n, k, rows, zeros[0], columns[0], nonfinite[0]);
++}
++
++void SampleBf16Density(hipStream_t s, const DenseMatrix& w, const void* x,
++                       int ldx, int rows, Epilogue ep, bool prefill,
++                       bool x16, bool y16) {
++  static const bool enabled = [] {
++    const char* value = std::getenv("GUFO_BF16_DENSITY");
++    return value && value[0] == '1' && value[1] == '\0';
++  }();
++  if (!enabled || prefill || x16 || y16 || ep != Epilogue::kStore ||
++      w.n != 3072 || (w.k != 4096 && w.k != 12288) ||
++      rows < 1 || rows > 7)
++    return;
++  // Independent sampling by shape and batch size, limited to 64 records
++  // per combination per host thread. The kernel runs on the input stream.
++  static thread_local std::map<std::pair<int, int>, unsigned> calls;
++  auto& count = calls[{w.k, rows}];
++  if (count >= 64u * 128u) return;
++  if (count++ % 128u != 0) return;
++  Bf16DensityKernel<<<1, 256, 0, s>>>(static_cast<const float*>(x), ldx,
++                                       w.n, w.k, rows);
++}
++
++// Opt-in, bounded and asynchronous GPU-event sampling. The events bracket
++// launches on their own stream; never synchronize the inference pipeline.
++// Timings on overlapping streams are not additive wall-clock timings.
++using Bf16ProfileKey = std::tuple<int, int, int, int, int, int, int>;
++
++class Bf16ProfileState {
++ public:
++  struct Sample {
++    hipEvent_t begin{}, end{};
++    Bf16ProfileKey key{};
++    hipStream_t stream{};
++    bool pending{false};
++  };
++
++  ~Bf16ProfileState() {
++    // Drain only completed measurements; do not synchronize at shutdown.
++    Collect();
++    for (auto& slot : slots_) {
++      if (slot.begin) (void)hipEventDestroy(slot.begin);
++      if (slot.end) (void)hipEventDestroy(slot.end);
++    }
++  }
++
++  Sample* Start(hipStream_t stream, const Bf16ProfileKey& key) {
++    if (disabled_) return nullptr;
++    auto& calls = calls_[key];
++    if ((calls++ % 32) != 0) return nullptr;
++    Collect();
++    for (auto& slot : slots_) {
++      if (slot.pending) continue;
++      if (!slot.begin && !CheckProfile(hipEventCreate(&slot.begin)))
++        return nullptr;
++      if (!slot.end && !CheckProfile(hipEventCreate(&slot.end)))
++        return nullptr;
++      if (!CheckProfile(hipEventRecord(slot.begin, stream))) return nullptr;
++      slot.key = key;
++      slot.stream = stream;
++      return &slot;
++    }
++    ++dropped_;
++    if (dropped_ == 1 || dropped_ % 128 == 0)
++      std::fprintf(stderr, "BF16_PROFILE_DROPPED count=%zu\n", dropped_);
++    return nullptr;
++  }
++
++  void End(Sample* slot) {
++    if (slot && CheckProfile(hipEventRecord(slot->end, slot->stream)))
++      slot->pending = true;
++  }
++
++ private:
++  bool CheckProfile(hipError_t result) {
++    if (result == hipSuccess) return true;
++    if (!disabled_)
++      std::fprintf(stderr, "BF16_PROFILE_DISABLED error=%s\n",
++                   hipGetErrorString(result));
++    disabled_ = true;
++    return false;
++  }
++
++  void Collect() {
++    if (disabled_) return;
++    for (auto& slot : slots_) {
++      if (!slot.pending) continue;
++      const auto status = hipEventQuery(slot.end);
++      if (status == hipErrorNotReady) continue;
++      if (!CheckProfile(status)) return;
++      float ms = 0.0f;
++      if (!CheckProfile(hipEventElapsedTime(&ms, slot.begin, slot.end))) return;
++      const auto [n, k, rows, ep, x16, y16, path] = slot.key;
++      std::fprintf(stderr,
++          "BF16_PROFILE n=%d k=%d rows=%d ep=%d x16=%d y16=%d path=%d us=%.3f\n",
++          n, k, rows, ep, x16, y16, path, static_cast<double>(ms) * 1000.0);
++      slot.pending = false;
++    }
++  }
++
++  std::array<Sample, 128> slots_{};
++  std::map<Bf16ProfileKey, std::size_t> calls_;
++  std::size_t dropped_{0};
++  bool disabled_{false};
++};
++
++class Bf16ProfileScope {
++ public:
++  Bf16ProfileScope(hipStream_t stream, const DenseMatrix& w, int rows,
++                   Epilogue ep, bool x16, bool y16, int path) {
++    static const bool enabled = [] {
++      const char* value = std::getenv("GUFO_BF16_PROFILE");
++      return value && value[0] == '1' && value[1] == '\0';
++    }();
++    if (!enabled) return;
++    static thread_local Bf16ProfileState state;
++    state_ = &state;
++    sample_ = state.Start(stream, {w.n, w.k, rows, static_cast<int>(ep),
++                                   x16, y16, path});
++  }
++  ~Bf16ProfileScope() {
++    if (sample_) state_->End(sample_);
++  }
++  Bf16ProfileScope(const Bf16ProfileScope&) = delete;
++  Bf16ProfileScope& operator=(const Bf16ProfileScope&) = delete;
++ private:
++  Bf16ProfileState* state_{nullptr};
++  Bf16ProfileState::Sample* sample_{nullptr};
++};
++
++}  // namespace
++
++void ProjectBF16(hipStream_t s, const DenseMatrix& w,
++                 const void* x, int ldx, void* y, int ldy,
++                 int rows, Epilogue ep, bool prefill,
++                 bool x_f16, bool y_f16, const PackedBF16Matrix* packed) {
++  if (rows <= 0)
++    return;
++
++  if (!w.bf16 || w.data == nullptr || x == nullptr || y == nullptr ||
++      w.n <= 0 || w.k <= 0 || ldx < w.k || ldy < w.n)
++    throw std::logic_error("nemochonk: invalid BF16 projection");
++
++  if (ep != Epilogue::kStore &&
++      ep != Epilogue::kAdd &&
++      ep != Epilogue::kRelu2)
++    throw std::logic_error("nemochonk: invalid BF16 epilogue");
++
++  SampleBf16Density(s, w, x, ldx, rows, ep, prefill, x_f16, y_f16);
++
++  const unsigned grid_y = rows > 65535 ? 65535 : rows;
++
++  // Preserve optimized native BF16 GEMV/GEMM paths.
++  const bool aligned =
++      w.k % 8 == 0 && ldx % 4 == 0 && ldy % 4 == 0 &&
++      reinterpret_cast<std::uintptr_t>(w.data) % 16 == 0 &&
++      reinterpret_cast<std::uintptr_t>(x) % 16 == 0 &&
++      reinterpret_cast<std::uintptr_t>(y) % 16 == 0;
++
++  const bool optimized = !x_f16 && !y_f16 && aligned && ep != Epilogue::kAdd;
++  static const bool mixed_wmma = [] {
++    const char* value = std::getenv("GUFO_BF16_MIXED_WMMA");
++    return !(value && value[0] == '0' && value[1] == '\0');
++  }();
++  const bool mixed = mixed_wmma && prefill && x_f16 && rows >= 16 &&
++                     aligned && w.k % 64 == 0 && ldx % 8 == 0;
++  const bool use_packed = packed && optimized && !prefill && rows <= 7 &&
++      w.k % 256 == 0 && packed->raw.data == w.data && packed->raw.bf16 &&
++      packed->raw.n == w.n && packed->raw.k == w.k &&
++      packed->mantissa && packed->exponent && packed->base;
++  // path: 0 = GemvDense, 1 = GemmBf16Split dispatcher,
++  //       2 = generic GPU kernel, 3 = mixed FP16-input BF16 WMMA,
++  //       4 = lossless packed GEMV.
++  Bf16ProfileScope profile(s, w, rows, ep, x_f16, y_f16,
++                           use_packed ? 4 : (mixed ? 3 : (optimized ? (prefill ? 1 : 0) : 2)));
++  if (mixed) {
++    GemmBf16F16(s, w, x, ldx, y, ldy, rows, ep, y_f16);
++    return;
++  }
++  if (optimized) {
++    if (prefill)
++      GemmBf16Split(s, w, static_cast<const float*>(x), ldx,
++                   static_cast<float*>(y), ldy, rows);
++    else if (use_packed)
++      GemvPackedBF16(s, *packed, static_cast<const float*>(x), ldx,
++                     static_cast<float*>(y), ldy, rows);
++    else
++      GemvDense(s, w, static_cast<const float*>(x), ldx,
++                static_cast<float*>(y), ldy, rows);
++
++    if (ep == Epilogue::kRelu2) {
++      const dim3 grid((w.n - 1) / 256 + 1, grid_y);
++      Bf16Relu2Kernel<<<grid, 256, 0, s>>>(
++          static_cast<float*>(y), w.n, ldy, rows);
++    }
++    return;
++  }
++
++  // Native BF16 fallback, entirely on GPU.
++  const dim3 grid((w.n - 1) / 8 + 1, grid_y);
++  const auto* weights = static_cast<const std::uint16_t*>(w.data);
++  const int e = static_cast<int>(ep);
++
++  if (x_f16 && y_f16)
++    Bf16ProjectKernel<true, true><<<grid, 256, 0, s>>>(
++        weights, w.n, w.k, x, ldx, y, ldy, rows, e);
++  else if (x_f16)
++    Bf16ProjectKernel<true, false><<<grid, 256, 0, s>>>(
++        weights, w.n, w.k, x, ldx, y, ldy, rows, e);
++  else if (y_f16)
++    Bf16ProjectKernel<false, true><<<grid, 256, 0, s>>>(
++        weights, w.n, w.k, x, ldx, y, ldy, rows, e);
++  else
++    Bf16ProjectKernel<false, false><<<grid, 256, 0, s>>>(
++        weights, w.n, w.k, x, ldx, y, ldy, rows, e);
++}
++
+ void EmbedQ8(hipStream_t s, const Q8Matrix& w, const std::int32_t* ids,
+              int rows, float* streams, int copies) {
+   if (EmbedRows(s, w.qs, w.d, w.k, w.ldq, ids, rows, streams, copies))
+@@ -3396,6 +3870,18 @@ void EmbedQ8(hipStream_t s, const Q8Matrix& w, const std::int32_t* ids,
+                                        copies);
+ }
+ 
++void EmbedBF16(hipStream_t s, const DenseMatrix& w, const std::int32_t* ids,
++                int rows, float* streams, int copies) {
++  if (rows <= 0)
++    return;
++  if (!w.bf16 || w.data == nullptr || w.n <= 0 || w.k <= 0 ||
++      ids == nullptr || streams == nullptr || copies <= 0)
++    throw std::logic_error("nemochonk: invalid BF16 embedding");
++  // As EmbedQ8, callers must validate vocabulary IDs before dispatch.
++  EmbedBF16Kernel<<<rows, 256, 0, s>>>(
++      static_cast<const std::uint16_t*>(w.data), w.k, ids, streams, copies);
++}
++
+ void Add(hipStream_t s, const float* a, const float* b, float* out,
+          std::size_t n) {
+   if (n > 0)
+diff --git a/src/models/nemochonk_nano/hip/nemochonk_kernels.hpp b/src/models/nemochonk_nano/hip/nemochonk_kernels.hpp
+index c60e86eb35c90cc29834b21cc782c2fedad2c2a7..bfaa87ddc68d66e9d38677027eb99f483abf1f5c 100644
+--- a/src/models/nemochonk_nano/hip/nemochonk_kernels.hpp
++++ b/src/models/nemochonk_nano/hip/nemochonk_kernels.hpp
+@@ -186,6 +186,19 @@ void GdpSettle(hipStream_t s, const GdpSettleList& list);
+ void GemvDense(hipStream_t s, const DenseMatrix& w, const float* x, int ldx,
+                float* y, int ldy, int rows);
+ 
++/// Experimental lossless BF16 representation, used only by the head benchmark.
++/// Per 256 weights: 256 sign/mantissa bytes, 128 exponent-nibble bytes,
++/// and a base exponent. Code 15 represents exponent 0; base 255 means use
++/// the original BF16 stripe. No rounding or weight approximation.
++struct PackedBF16Matrix {
++  DenseMatrix raw;
++  const std::uint32_t* mantissa{nullptr};
++  const std::uint32_t* exponent{nullptr};
++  const std::uint8_t* base{nullptr};
++};
++void GemvPackedBF16(hipStream_t s, const PackedBF16Matrix& w,
++                    const float* x, int ldx, float* y, int ldy, int rows);
++
+ /// y = W x for a BF16 W (k a multiple of 16) on the matrix cores, for prompt
+ /// passes: x splits exactly into three BF16 parts, whose products with W are
+ /// exact in the F32 accumulators, so y has F32 accuracy (it differs from
+@@ -194,11 +207,30 @@ void GemvDense(hipStream_t s, const DenseMatrix& w, const float* x, int ldx,
+ void GemmBf16Split(hipStream_t s, const DenseMatrix& w, const float* x, int ldx,
+                    float* y, int ldy, int rows);
+ 
++
++/// BF16 matrix-core prefill with exactly split FP16 activations and FP32
++/// accumulators. Caller checks 16-byte alignment, K divisible by 64, and
++/// FP16 input stride divisible by eight. Epilogue applied before output cast.
++void GemmBf16F16(hipStream_t s, const DenseMatrix& w, const void* x, int ldx,
++                 void* y, int ldy, int rows, Epilogue ep, bool y16);
++
++/// Native BF16 projection with F32/F16 activations.
++/// Uses existing optimized kernels where applicable.
++void ProjectBF16(hipStream_t s, const DenseMatrix& w,
++                 const void* x, int ldx, void* y, int ldy,
++                 int rows, Epilogue ep, bool prefill,
++                 bool x_f16 = false, bool y_f16 = false,
++                 const PackedBF16Matrix* packed = nullptr);
++
+ /// out[t][0..k) = dequantized row ids[t] of a Q8_0 matrix with k columns; the
+ /// three hyper-connection streams start equal: streams[t][s][i] = out[t][i].
+ void EmbedQ8(hipStream_t s, const Q8Matrix& w, const std::int32_t* ids,
+              int rows, float* streams, int copies = 3);
+ 
++/// Native BF16 token rows widened exactly to F32, with HC copies.
++void EmbedBF16(hipStream_t s, const DenseMatrix& w, const std::int32_t* ids,
++                int rows, float* streams, int copies = 3);
++
+ /// Hyper-connection read: out[t] = rmsnorm(sum_s r[s] S[t][s]) * norm. A
+ /// second (r2, norm2, out2) read of the same streams is optional. Output rows
+ /// have stride ldo. With out_f16 (here and in the HcWrite*Read calls) `out`
+diff --git a/src/models/nemochonk_nano/hip/nemochonk_mega_gdp.hip b/src/models/nemochonk_nano/hip/nemochonk_mega_gdp.hip
+index 84f1f17fc5e697c29006a319e2e8c652db49d166..a74cd2f105f7445e5c406820b14a2758204be313 100644
+--- a/src/models/nemochonk_nano/hip/nemochonk_mega_gdp.hip
++++ b/src/models/nemochonk_nano/hip/nemochonk_mega_gdp.hip
+@@ -152,6 +152,72 @@ __device__ __forceinline__ void OutGemvStriped(
+   }
+ }
+ 
++// Two BF16 weight rows per wave, matching the projection block's existing
++// row layout. Each dot uses the same 8-wide lane order and WaveSum as
++// GemvDenseKernel, without rounding the FP32 activations. Read weights once
++// for all verification rows and share input stripes between waves.
++template<int R>
++__device__ __forceinline__ void Bf16MegaProjection(
++    int row_base, int lane, int wave, float4 (*sx)[4][kWave],
++    const GdpMegaArgs& A) {
++  constexpr int groups = kGemvRowsPerWave;
++  const auto* w = static_cast<const std::uint16_t*>(A.proj_bf16.data);
++  float acc[groups][R] = {};
++  for (int off0 = 0; off0 < kEmbd; off0 += 256) {
++    const int off = off0 + lane * 8;
++    if constexpr (R >= 3) {
++      if (wave < R) {
++        const auto* xp = reinterpret_cast<const float4*>(
++            A.x + static_cast<std::size_t>(wave) * A.ldx + off);
++        sx[wave][0][lane] = xp[0];
++        sx[wave][1][lane] = xp[1];
++      }
++      __syncthreads();
++    }
++#pragma unroll
++    for (int g = 0; g < groups; ++g) {
++      const int row = row_base + wave + g * kMegaWaves;
++      const uint4 u = *reinterpret_cast<const uint4*>(
++          w + static_cast<std::size_t>(row) * kEmbd + off);
++      const std::uint32_t bits[4] = {u.x, u.y, u.z, u.w};
++      float wv[8];
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        wv[2*i] = __uint_as_float(bits[i] << 16);
++        wv[2*i+1] = __uint_as_float(bits[i] & 0xFFFF0000u);
++      }
++#pragma unroll
++      for (int t = 0; t < R; ++t) {
++        float4 a, b;
++        if constexpr (R >= 3) {
++          a = sx[t][0][lane];
++          b = sx[t][1][lane];
++        } else {
++          const auto* xp = reinterpret_cast<const float4*>(
++              A.x + static_cast<std::size_t>(t) * A.ldx + off);
++          a = xp[0]; b = xp[1];
++        }
++        const float xv[8] = {a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w};
++#pragma unroll
++        for (int i = 0; i < 8; ++i)
++          acc[g][t] = fmaf(wv[i], xv[i], acc[g][t]);
++      }
++    }
++    if constexpr (R >= 3)
++      __syncthreads();
++  }
++#pragma unroll
++  for (int g = 0; g < groups; ++g) {
++#pragma unroll
++    for (int t = 0; t < R; ++t) {
++      const float v = WaveSum(acc[g][t]);
++      if (lane == 0)
++        A.proj[static_cast<std::size_t>(t) * A.ld_proj +
++               row_base + wave + g * kMegaWaves] = v;
++    }
++  }
++}
++
+ /// Stripes of the projection whose weight loads issue together
+ /// (GemvQ8Rows): all at one row, which has the registers.
+ template<int R>
+@@ -182,7 +248,7 @@ constexpr unsigned kMegaMinWaves = R == 1   ? 1
+ /// counters. kLog: a verification's row log (delta) and the replay of the
+ /// last one's kept rows, which the conv and recurrence waves do before they
+ /// wait for this launch's rows.
+-template<int R, bool kLog, bool kTail>
++template<int R, bool kLog, bool kTail, bool kBF16 = false>
+ __global__ __launch_bounds__(kMegaThreads) __attribute__((
+     amdgpu_waves_per_eu(kMegaMinWaves<R>))) void GdpMegaKernel(GdpMegaArgs A) {
+   // GemvQ8's shapes: rows 3 runs the 4-token block, inexact.
+@@ -265,11 +331,15 @@ __global__ __launch_bounds__(kMegaThreads) __attribute__((
+     word = sync + kSyncGate + (b0 - kPairsEnd) / kStripeGateBlocks;
+   }
+   if (row_base >= 0) {
+-    GemvQ8Rows<kPT, kGemvRowsPerWave, kMegaWaves, R != 3, kEmbd, true,
+-               kProjAhead<R>>(row_base, 0, lane, wave, sx, A.proj_w.qs,
+-                              A.proj_w.d, A.proj_w.n, A.proj_w.k, A.proj_w.ldq,
+-                              A.x, A.ldx, A.proj, A.ld_proj, R,
+-                              static_cast<int>(Epilogue::kStore));
++    if constexpr (kBF16) {
++      Bf16MegaProjection<R>(row_base, lane, wave, sx, A);
++    } else {
++      GemvQ8Rows<kPT, kGemvRowsPerWave, kMegaWaves, R != 3, kEmbd, true,
++                 kProjAhead<R>>(row_base, 0, lane, wave, sx, A.proj_w.qs,
++                                A.proj_w.d, A.proj_w.n, A.proj_w.k, A.proj_w.ldq,
++                                A.x, A.ldx, A.proj, A.ld_proj, R,
++                                static_cast<int>(Epilogue::kStore));
++    }
+     block_done(word);
+     return;
+   }
+@@ -381,20 +451,33 @@ void GdpWaitPairs(hipStream_t s, const unsigned* pairs_done, unsigned target) {
+ 
+ GdpMegaRan GdpLayerMega(hipStream_t s, const GdpMegaArgs& a) {
+   const int rows = a.rows;
++  const bool bf16 = a.proj_bf16.data != nullptr;
++  const bool valid = bf16
++      ? a.proj_bf16.bf16 && a.proj_bf16.n == kGdpProjRows &&
++        a.proj_bf16.k == kEmbd && a.x != nullptr && a.proj != nullptr &&
++        a.ldx >= kEmbd && a.ldx % 4 == 0 && a.ld_proj >= kGdpProjRows &&
++        reinterpret_cast<std::uintptr_t>(a.x) % 16 == 0 &&
++        reinterpret_cast<std::uintptr_t>(a.proj_bf16.data) % 16 == 0
++      : a.proj_w.n == kGdpProjRows && a.proj_w.k == kEmbd && a.proj_w.tail;
+   if (rows < 1 || rows > kMaxRows || a.sync == nullptr ||
+-      a.waits.gave_up == nullptr || a.proj_w.n != kGdpProjRows ||
+-      a.proj_w.k != kEmbd || !a.proj_w.tail)
++      a.waits.gave_up == nullptr || !valid)
+     return GdpMegaRan::kNo;
+   // gdp_out and the HC write in the launch: one row (with more, holding
+   // the gdp_out rows' weights costs the projection occupancy, and the tail
+   // gains nothing over its own launches).
+-  const bool tail = rows == 1 && a.out_w.qs != nullptr &&
++  const bool tail = !bf16 && rows == 1 && a.out_w.qs != nullptr &&
+                     a.streams != nullptr && a.out_w.n == kEmbd &&
+                     a.out_w.k == kGdpOutK;
+   const unsigned blocks = static_cast<unsigned>(
+       kAbBlocks + 1 + kGdpPairs * kPairBlocks + kGateBlocks + kNormBlocks +
+       (tail ? kOutBlocks + rows : 0));
+   const auto run = [&]<int kR, bool kLog, bool kTail>() {
++    if constexpr (!kTail) {
++      if (bf16) {
++        GdpMegaKernel<kR, kLog, false, true><<<blocks, kMegaThreads, 0, s>>>(a);
++        return;
++      }
++    }
+     GdpMegaKernel<kR, kLog, kTail><<<blocks, kMegaThreads, 0, s>>>(a);
+   };
+   switch (rows) {
+diff --git a/src/models/nemochonk_nano/hip/nemochonk_mega_gdp.hpp b/src/models/nemochonk_nano/hip/nemochonk_mega_gdp.hpp
+index c7a0dcb8d31fff364e59f8bf9451b108a6a14387..b7bfc33ae66ef3e8ec609a5a99f9fb9b6d16cb26 100644
+--- a/src/models/nemochonk_nano/hip/nemochonk_mega_gdp.hpp
++++ b/src/models/nemochonk_nano/hip/nemochonk_mega_gdp.hpp
+@@ -19,6 +19,8 @@ struct GdpMegaArgs {
+   int rows{0};
+   // GemvQ8(proj_w, x) -> proj [rows][ld_proj]
+   Q8Matrix proj_w{};
++  // Native BF16 projection; when present, the tail remains a separate launch.
++  DenseMatrix proj_bf16{};
+   const float* x{};
+   int ldx{0};
+   float* proj{};
+diff --git a/src/models/nemochonk_nano/hip/nemochonk_mega_misc.hip b/src/models/nemochonk_nano/hip/nemochonk_mega_misc.hip
+index e4f3270ba0145f0b8f4cfd78466f0da1993a58db..bc6fb9eab9e2a128c0b1bcfe220147579b57908d 100644
+--- a/src/models/nemochonk_nano/hip/nemochonk_mega_misc.hip
++++ b/src/models/nemochonk_nano/hip/nemochonk_mega_misc.hip
+@@ -184,8 +184,10 @@ constexpr int kMtpPer = kMtpDim / 256;
+ /// grid (2, rows): block (0, t) embeds token t (EmbedQ8Kernel's values, to
+ /// emb) and RMS-normalizes it with enorm into hid[t][0, 3072); block (1, t)
+ /// RMS-normalizes h[t] with hnorm into hid[t][3072, 6144).
++template<bool kBF16>
+ __global__ __launch_bounds__(256) void MtpInputKernel(
+     const std::int8_t* __restrict__ qs, const __half* __restrict__ d, int ldq,
++    const std::uint16_t* __restrict__ bf16,
+     const std::int32_t* __restrict__ ids, float* __restrict__ emb,
+     const float* __restrict__ h, const float* __restrict__ enorm,
+     const float* __restrict__ hnorm, float* __restrict__ hid, int ld_hid,
+@@ -201,8 +203,12 @@ __global__ __launch_bounds__(256) void MtpInputKernel(
+ #pragma unroll
+     for (int j = 0; j < kMtpPer; ++j) {
+       const int i = threadIdx.x + 256 * j;
+-      xv[j] = __half2float(d[row * (kMtpDim / 32) + i / 32]) *
+-              static_cast<float>(qs[row * ldq + i]);
++      if constexpr (kBF16)
++        xv[j] = __uint_as_float(static_cast<std::uint32_t>(
++            bf16[row * kMtpDim + i]) << 16);
++      else
++        xv[j] = __half2float(d[row * (kMtpDim / 32) + i / 32]) *
++                static_cast<float>(qs[row * ldq + i]);
+       e[i] = xv[j];
+     }
+     RmsNormRegs<kMtpDim>(xv, enorm, eps, red,
+@@ -1091,8 +1097,24 @@ void MtpInput(hipStream_t s, const std::int8_t* qs, const __half* d, int k,
+     throw std::invalid_argument("nemochonk: MTP input width");
+   if (ids == nullptr && rows > MtpIds::kMax)
+     throw std::invalid_argument("nemochonk: MTP input ids");
+-  MtpInputKernel<<<dim3(2, rows), 256, 0, s>>>(qs, d, ldq, ids, emb, h, enorm,
+-                                               hnorm, hid, ld_hid, eps, args);
++  MtpInputKernel<false><<<dim3(2, rows), 256, 0, s>>>(
++      qs, d, ldq, nullptr, ids, emb, h, enorm, hnorm, hid, ld_hid, eps, args);
++}
++
++void MtpInputBF16(hipStream_t s, const DenseMatrix& w,
++                  const std::int32_t* ids, int rows, float* emb,
++                  const float* h, const float* enorm, const float* hnorm,
++                  float* hid, int ld_hid, float eps, const MtpIds& args) {
++  if (rows <= 0)
++    return;
++  if (!w.bf16 || !w.data || w.k != kMtpDim || w.n <= 0 ||
++      ld_hid < 2 * kMtpDim)
++    throw std::invalid_argument("nemochonk: BF16 MTP input shape");
++  if (ids == nullptr && rows > MtpIds::kMax)
++    throw std::invalid_argument("nemochonk: MTP input ids");
++  MtpInputKernel<true><<<dim3(2, rows), 256, 0, s>>>(
++      nullptr, nullptr, 0, static_cast<const std::uint16_t*>(w.data),
++      ids, emb, h, enorm, hnorm, hid, ld_hid, eps, args);
+ }
+ 
+ void MtpResidualNorm(hipStream_t s, const float* mx, const float* upd,
+diff --git a/src/models/nemochonk_nano/hip/nemochonk_mega_misc.hpp b/src/models/nemochonk_nano/hip/nemochonk_mega_misc.hpp
+index 9cb66f410f3c2b865b1b9ea0739dca0c948084b1..3a5cc04b3b155d62a87401211022d54e8f65066d 100644
+--- a/src/models/nemochonk_nano/hip/nemochonk_mega_misc.hpp
++++ b/src/models/nemochonk_nano/hip/nemochonk_mega_misc.hpp
+@@ -74,6 +74,12 @@ void MtpInput(hipStream_t s, const std::int8_t* qs, const __half* d, int k,
+               const float* h, const float* enorm, const float* hnorm,
+               float* hid, int ld_hid, float eps, const MtpIds& args = {});
+ 
++/// Same normalization and layout as MtpInput, using native BF16 embeddings.
++void MtpInputBF16(hipStream_t s, const DenseMatrix& w,
++                  const std::int32_t* ids, int rows, float* emb,
++                  const float* h, const float* enorm, const float* hnorm,
++                  float* hid, int ld_hid, float eps, const MtpIds& args = {});
++
+ /// res = mx + upd (whole rows of ld), RmsNorm(res, w0) to out0 and
+ /// RmsNorm(mx, w1) to out1, in one launch (rows of 3,072 values).
+ /// (Without w1 only the first norm.)
+diff --git a/src/models/nemochonk_nano/hip/nemochonk_prefill.hip b/src/models/nemochonk_nano/hip/nemochonk_prefill.hip
+index 90845ae0bd736f9bb20653887d3582bcfb12ccd1..64d3aa28245ec61999b4dc6e706c6189539b9af3 100644
+--- a/src/models/nemochonk_nano/hip/nemochonk_prefill.hip
++++ b/src/models/nemochonk_nano/hip/nemochonk_prefill.hip
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
++#include <type_traits>
+ #include <utility>
+ 
+ #include "src/models/nemochonk_nano/hip/nemochonk_mxfp4_raw.hpp"
+@@ -1096,10 +1097,15 @@ constexpr int kSplitWaves = 16;   // a block covers 512 columns
+ /// A block takes 64 tokens because each block reads the whole matrix (the
+ /// router's 3 MB outgrow L2), and loads each weight fragment a K step ahead.
+ /// grid (n / 512, rows / 64).
++template<bool X16 = false, bool Y16 = false, Epilogue Ep = Epilogue::kStore>
+ __global__ __launch_bounds__(kSplitWaves* kWave) void GemmBf16SplitKernel(
+     const std::uint16_t* __restrict__ w, int n, int k,
+-    const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy,
+-    int rows) {
++    const void* __restrict__ x_raw, int ldx, void* __restrict__ y_raw,
++    int ldy, int rows) {
++  using In = std::conditional_t<X16, _Float16, float>;
++  using Out = std::conditional_t<Y16, _Float16, float>;
++  const auto* x = static_cast<const In*>(x_raw);
++  auto* y = static_cast<Out*>(y_raw);
+   using v16s = short __attribute__((ext_vector_type(16)));
+   using v16s_a16 = short __attribute__((ext_vector_type(16), aligned(16)));
+   constexpr int kM = kSplitTokens / 16, kStride = kSplitChunk + 8;  // shorts
+@@ -1117,10 +1123,10 @@ __global__ __launch_bounds__(kSplitWaves* kWave) void GemmBf16SplitKernel(
+ #pragma unroll
+   for (int p = 0; p < kPx; ++p)
+     xo[p] = (static_cast<unsigned>(
+-                 t0 + min(tid / 8 + p * (kThreads / 8), count - 1)) *
++                 min(tid / 8 + p * (kThreads / 8), count - 1)) *
+                  ldx +
+              (tid % 8) * 8) *
+-            sizeof(float);
++            sizeof(In);
+   unsigned wo[kSplitCols];
+ #pragma unroll
+   for (int f = 0; f < kSplitCols; ++f)
+@@ -1128,11 +1134,20 @@ __global__ __launch_bounds__(kSplitWaves* kWave) void GemmBf16SplitKernel(
+             sizeof(std::uint16_t);
+   f4 xv[kPx][2];
+   const auto load_x = [&](int kc) {
+-    const UniformBase xb(x + min(kc, k - kSplitChunk));
++    const UniformBase xb(x + static_cast<std::size_t>(t0) * ldx +
++                         min(kc, k - kSplitChunk));
+ #pragma unroll
+     for (int p = 0; p < kPx; ++p) {
+-      xv[p][0] = xb.Load<f4>(xo[p]);
+-      xv[p][1] = xb.Load<f4>(xo[p], 16);
++      if constexpr (X16) {
++        using v8h = _Float16 __attribute__((ext_vector_type(8), aligned(16)));
++        const v8h a = xb.Load<v8h>(xo[p]);
++#pragma unroll
++        for (int i = 0; i < 8; ++i)
++          xv[p][i / 4][i % 4] = static_cast<float>(a[i]);
++      } else {
++        xv[p][0] = xb.Load<f4>(xo[p]);
++        xv[p][1] = xb.Load<f4>(xo[p], 16);
++      }
+     }
+   };
+   const auto stage_x = [&](int buf) {
+@@ -1141,7 +1156,8 @@ __global__ __launch_bounds__(kSplitWaves* kWave) void GemmBf16SplitKernel(
+       std::uint16_t part[2][8];
+ #pragma unroll
+       for (int i = 0; i < 8; ++i) {
+-        // x ~= p0 + p1 (16 bits of mantissa, wider than F16).
++        // Two BF16 parts reconstruct every finite FP16 input exactly.
++        // For F32 this retains the original two-part approximation.
+         const float v = xv[p][i / 4][i % 4];
+         const std::uint32_t b0 = __float_as_uint(v) & 0xFFFF0000u;
+         const float r1 = v - __uint_as_float(b0);
+@@ -1201,12 +1217,18 @@ __global__ __launch_bounds__(kSplitWaves* kWave) void GemmBf16SplitKernel(
+     const int col = c0 + f * 16 + ln;
+     if (col >= n)
+       continue;
+-    unsigned off = (hi * ldy + col) * sizeof(float);
++    unsigned off = (hi * ldy + col) * sizeof(Out);
+ #pragma unroll
+     for (int m = 0; m < kM; ++m)
+       FragmentRows(m, 0, count, hi, [&](int e) {
+-        UniformBase(y + static_cast<std::size_t>(t0 + 16 * m + 2 * e) * ldy)
+-            .Store(off, static_cast<float>(acc[f][m][e]));
++        const auto base = UniformBase(
++            y + static_cast<std::size_t>(t0 + 16 * m + 2 * e) * ldy);
++        float value = acc[f][m][e];
++        if constexpr (Ep == Epilogue::kAdd)
++          value += static_cast<float>(base.Load<Out>(off));
++        if constexpr (Ep == Epilogue::kRelu2)
++          value = Relu2(value);
++        base.Store(off, static_cast<Out>(value));
+       });
+   }
+ }
+@@ -2994,11 +3016,35 @@ void GemmBf16Split(hipStream_t s, const DenseMatrix& w, const float* x, int ldx,
+   }
+   const dim3 grid(Blocks(w.n, kSplitWaves * kSplitCols * 16),
+                   Blocks(rows, kSplitTokens));
+-  GemmBf16SplitKernel<<<grid, kSplitWaves * kWave, 0, s>>>(
++  GemmBf16SplitKernel<><<<grid, kSplitWaves * kWave, 0, s>>>(
+       static_cast<const std::uint16_t*>(w.data), w.n, w.k, x, ldx, y, ldy,
+       rows);
+ }
+ 
++// Only called for aligned BF16 weights and FP16 input, K divisible by 64.
++// No temporary device buffer, host transfer or activation quantization.
++void GemmBf16F16(hipStream_t s, const DenseMatrix& w, const void* x, int ldx,
++                 void* y, int ldy, int rows, Epilogue ep, bool y16) {
++  const dim3 grid(Blocks(w.n, kSplitWaves * kSplitCols * 16),
++                  Blocks(rows, kSplitTokens));
++  const auto run = [&]<bool Y16, Epilogue E>() {
++    GemmBf16SplitKernel<true, Y16, E><<<grid, kSplitWaves * kWave, 0, s>>>(
++        static_cast<const std::uint16_t*>(w.data), w.n, w.k, x, ldx, y, ldy,
++        rows);
++  };
++  const auto dispatch = [&]<bool Y16>() {
++    switch (ep) {
++      case Epilogue::kStore: run.template operator()<Y16, Epilogue::kStore>(); break;
++      case Epilogue::kAdd: run.template operator()<Y16, Epilogue::kAdd>(); break;
++      case Epilogue::kRelu2: run.template operator()<Y16, Epilogue::kRelu2>(); break;
++    }
++  };
++  if (y16)
++    dispatch.template operator()<true>();
++  else
++    dispatch.template operator()<false>();
++}
++
+ namespace {
+ 
+ /// The matrix of a dense GEMM. Its scales: Q8Matrix::dc, else d.
+diff --git a/src/models/nemochonk_nano/hip/nemochonk_sparse_gemv.hip b/src/models/nemochonk_nano/hip/nemochonk_sparse_gemv.hip
+index 8bca8944d41f8fc09a076f06bfb69faebca5b6e7..60326437311f44113262c681918f329cb2470709 100644
+--- a/src/models/nemochonk_nano/hip/nemochonk_sparse_gemv.hip
++++ b/src/models/nemochonk_nano/hip/nemochonk_sparse_gemv.hip
+@@ -152,6 +152,58 @@ __global__ __launch_bounds__(256) void ColGemvReduceKernel(
+                            __HIP_MEMORY_SCOPE_AGENT);
+ }
+ 
++// Store BF16 bits unchanged as [k][n]. This is a one-time layout conversion.
++__global__ void BuildColBF16Kernel(const std::uint16_t* src, int n, int k,
++                                  std::uint16_t* dst) {
++  const int r = blockIdx.x * blockDim.x + threadIdx.x;
++  const int c = blockIdx.y;
++  if (r < n)
++    dst[static_cast<std::size_t>(c) * n + r] =
++        src[static_cast<std::size_t>(r) * k + c];
++}
++
++// Each slot reproduces the corresponding lane of GemvDenseKernel:
++// 8 adjacent values per 256-value stripe, in original FMA order.
++template<int T>
++__global__ __launch_bounds__(64) void ColGemvBF16Partial(
++    const std::uint16_t* __restrict__ w, int n, int k,
++    const float* __restrict__ x, int ldx, float* __restrict__ partial) {
++  const int slot = blockIdx.y;
++  const int r = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
++  if (r >= n)
++    return;
++  float a[T] = {}, b[T] = {};
++  for (int off = slot * 8; off < k; off += 256) {
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      float v[T];
++      bool need = false;
++#pragma unroll
++      for (int t = 0; t < T; ++t) {
++        v[t] = x[static_cast<std::size_t>(t) * ldx + off + j];
++        need |= v[t] != 0.0f;
++      }
++      if (!need)
++        continue;
++      const std::uint32_t pair = *reinterpret_cast<const std::uint32_t*>(
++          w + static_cast<std::size_t>(off + j) * n + r);
++      const float w0 = __uint_as_float(pair << 16);
++      const float w1 = __uint_as_float(pair & 0xffff0000u);
++#pragma unroll
++      for (int t = 0; t < T; ++t) {
++        a[t] = fmaf(w0, v[t], a[t]);
++        b[t] = fmaf(w1, v[t], b[t]);
++      }
++    }
++  }
++#pragma unroll
++  for (int t = 0; t < T; ++t) {
++    float* p = partial + (static_cast<std::size_t>(t) * kSlots + slot) * n + r;
++    p[0] = a[t];
++    p[1] = b[t];
++  }
++}
++
+ }  // namespace
+ 
+ std::size_t ColQ8Bytes(int n, int k) {
+@@ -195,4 +247,29 @@ unsigned ColGemvQ8(hipStream_t s, const ColQ8Matrix& w, const float* x, int ldx,
+   return static_cast<unsigned>(blocks * rows);
+ }
+ 
++void BuildColBF16(hipStream_t s, const DenseMatrix& src, std::uint16_t* dst) {
++  if (!src.bf16 || !src.data || !dst || src.n <= 0 || src.k <= 0 ||
++      src.n % 2 != 0 || src.k % 256 != 0)
++    throw std::invalid_argument("nemochonk: column BF16 shape");
++  BuildColBF16Kernel<<<dim3(Blocks(src.n, 256), src.k), 256, 0, s>>>(
++      static_cast<const std::uint16_t*>(src.data), src.n, src.k, dst);
++}
++
++void ColGemvBF16(hipStream_t s, const std::uint16_t* w, int n, int k,
++                 const float* x, int ldx, float* y, int ldy, int rows,
++                 float* scratch) {
++  if (!w || !x || !y || !scratch || n <= 0 || k <= 0 || n % 2 != 0 ||
++      k % 256 != 0 || ldx < k || ldy < n || rows < 1 || rows > kColGemvTokens)
++    throw std::invalid_argument("nemochonk: column BF16 GEMV shape");
++  const dim3 grid(Blocks(n, 128), kSlots);
++  switch (rows) {
++    case 1: ColGemvBF16Partial<1><<<grid, 64, 0, s>>>(w, n, k, x, ldx, scratch); break;
++    case 2: ColGemvBF16Partial<2><<<grid, 64, 0, s>>>(w, n, k, x, ldx, scratch); break;
++    case 3: ColGemvBF16Partial<3><<<grid, 64, 0, s>>>(w, n, k, x, ldx, scratch); break;
++    case 4: ColGemvBF16Partial<4><<<grid, 64, 0, s>>>(w, n, k, x, ldx, scratch); break;
++  }
++  ColGemvReduceKernel<<<dim3(Blocks(n, 256), rows), 256, 0, s>>>(
++      scratch, n, y, ldy, nullptr);
++}
++
+ }  // namespace gufo::models::nemochonk::hipk
+diff --git a/src/models/nemochonk_nano/hip/nemochonk_sparse_gemv.hpp b/src/models/nemochonk_nano/hip/nemochonk_sparse_gemv.hpp
+index c1fde753b9af48e9cbb576bf0dfcc9b70c74aef1..c61350340ab0972b255ec2bac31067e2f6b4308e 100644
+--- a/src/models/nemochonk_nano/hip/nemochonk_sparse_gemv.hpp
++++ b/src/models/nemochonk_nano/hip/nemochonk_sparse_gemv.hpp
+@@ -42,4 +42,12 @@ unsigned ColGemvQ8(hipStream_t s, const ColQ8Matrix& w, const float* x, int ldx,
+                    float* y, int ldy, int rows, float* scratch,
+                    unsigned* done = nullptr);
+ 
++// Experimental native BF16 column layout: every 16-bit weight is copied
++// unchanged. Finite weights and activations are required for zero skipping.
++// Scratch size is ColGemvScratchBytes(n); rows must be in [1,4].
++void BuildColBF16(hipStream_t s, const DenseMatrix& src, std::uint16_t* dst);
++void ColGemvBF16(hipStream_t s, const std::uint16_t* w, int n, int k,
++                 const float* x, int ldx, float* y, int ldy, int rows,
++                 float* scratch);
++
+ }  // namespace gufo::models::nemochonk::hipk
+diff --git a/src/models/nemochonk_nano/nemochonk_engine.cpp b/src/models/nemochonk_nano/nemochonk_engine.cpp
+index d4cf8118811f7e241477c8998dceae1c4021526a..38fd1dc23a072d83b194a9907e7c3382cd5a6c14 100644
+--- a/src/models/nemochonk_nano/nemochonk_engine.cpp
++++ b/src/models/nemochonk_nano/nemochonk_engine.cpp
+@@ -1,3 +1,4 @@
++#include <limits>
+ #include "src/models/nemochonk_nano/nemochonk_engine.hpp"
+ 
+ #include <algorithm>
+@@ -20,6 +21,7 @@
+ #include <gufo/ext/gguf_reader.hpp>
+ #include <gufo/ext/host.hpp>
+ #include <gufo/ext/platform/prefault.hpp>
++#include <initializer_list>
+ #include <iterator>
+ #include <numeric>
+ #include <stdexcept>
+@@ -87,6 +89,8 @@ constexpr std::size_t kPrefetchTailBytes = std::size_t{8} << 20;
+ 
+ void AddHead(hipk::PrefetchRanges& p, const hipk::Q8Matrix& w,
+              std::size_t bytes) {
++  if (w.qs == nullptr || w.n <= 0 || w.ldq <= 0)
++    return;
+   p.data[p.n] = w.qs;
+   p.bytes[p.n++] = std::min(
+       bytes, static_cast<std::size_t>(w.n) * static_cast<std::size_t>(w.ldq));
+@@ -151,6 +155,73 @@ hipk::GdpReplay ReplayOf(hipk::GdpReplay replay, int ordinal) {
+   return replay;
+ }
+ 
++// Build the tested lossless representation in bounded host chunks. Raw
++// stripes remain available in the original device matrix, also used by MTP.
++void BuildPackedHead(hipStream_t stream, Tensor tensor,
++                     const hipk::PackedBF16Matrix& packed, bool report = true) {
++  constexpr std::size_t stripe = 256;
++  constexpr std::size_t chunk_stripes = 4096;
++  const std::size_t count = tensor->ElementCount();
++  const auto* raw = reinterpret_cast<const unsigned char*>(tensor->data);
++  std::vector<std::uint16_t> host(chunk_stripes * stripe);
++  std::vector<std::uint32_t> mantissa(chunk_stripes * stripe / 4);
++  std::vector<std::uint32_t> exponent(chunk_stripes * stripe / 8);
++  std::vector<std::uint8_t> base(chunk_stripes);
++  std::size_t encoded = 0;
++  for (std::size_t first = 0; first < count / stripe;
++       first += chunk_stripes) {
++    const std::size_t stripes = std::min(chunk_stripes, count / stripe - first);
++    const std::size_t weights = stripes * stripe;
++    std::memcpy(host.data(), raw + first * stripe * sizeof(std::uint16_t),
++                weights * sizeof(std::uint16_t));
++    std::fill_n(mantissa.begin(), weights / 4, 0u);
++    std::fill_n(exponent.begin(), weights / 8, 0u);
++    std::fill_n(base.begin(), stripes, std::uint8_t{255});
++    for (std::size_t i = 0; i < stripes; ++i) {
++      const std::size_t start = i * stripe;
++      unsigned lo = 255, hi = 0;
++      bool finite = true;
++      for (std::size_t j = start; j < start + stripe; ++j) {
++        const unsigned e = (host[j] >> 7) & 255u;
++        if (e == 255u) finite = false;
++        if (e != 0) { lo = std::min(lo, e); hi = std::max(hi, e); }
++      }
++      if (!finite) continue;  // Preserve the original raw stripe.
++      if (hi == 0) lo = 1;
++      else if (hi - lo > 14u) continue;
++      base[i] = static_cast<std::uint8_t>(lo);
++      ++encoded;
++      for (std::size_t j = start; j < start + stripe; ++j) {
++        const unsigned u = host[j], e = (u >> 7) & 255u;
++        const unsigned m = ((u >> 8) & 128u) | (u & 127u);
++        const unsigned code = e == 0 ? 15u : e - lo;
++        mantissa[j / 4] |= m << (8 * (j % 4));
++        exponent[j / 8] |= code << (4 * (j % 8));
++      }
++      for (std::size_t j = start; j < start + stripe; ++j) {
++        const unsigned m = (mantissa[j / 4] >> (8 * (j % 4))) & 255u;
++        const unsigned code = (exponent[j / 8] >> (4 * (j % 8))) & 15u;
++        const unsigned e = code == 15u ? 0u : base[i] + code;
++        if ((((m & 128u) << 8) | (e << 7) | (m & 127u)) != host[j])
++          throw std::logic_error("nemochonk: packed head round trip failed");
++      }
++    }
++    Check(hipMemcpyAsync(const_cast<std::uint32_t*>(packed.mantissa) + first * stripe / 4,
++                         mantissa.data(), weights, hipMemcpyHostToDevice, stream),
++          "packed head mantissa");
++    Check(hipMemcpyAsync(const_cast<std::uint32_t*>(packed.exponent) + first * stripe / 8,
++                         exponent.data(), weights / 2, hipMemcpyHostToDevice, stream),
++          "packed head exponent");
++    Check(hipMemcpyAsync(const_cast<std::uint8_t*>(packed.base) + first,
++                         base.data(), stripes, hipMemcpyHostToDevice, stream),
++          "packed head base");
++    Check(hipStreamSynchronize(stream), "packed head upload");
++  }
++  if (report)
++    std::fprintf(stderr, "BF16_PACKED_HEAD enabled stripes=%zu packed=%zu extra_bytes=%zu roundtrip=PASS\n",
++               count / stripe, encoded, count + count / 2 + count / stripe);
++}
++
+ /// A prompt pass's relu2 FFN pair on F16 x: up writes hid as F16, which the
+ /// down GEMM rounds its input to anyway (the same values, half the hid
+ /// traffic, and the down's 192-token F16-x tile).
+@@ -163,6 +234,42 @@ void UpDownF16(hipStream_t st, const hipk::Q8Matrix& up,
+   hipk::GemmQ8(st, down, h16, kLdHid, y, kLdU, rows, hipk::Epilogue::kStore);
+ }
+ 
++void GemvProjection(hipStream_t st, const hipk::Q8Matrix& q8,
++                    const hipk::DenseMatrix& bf16, const float* x, int ldx,
++                    float* y, int ldy, int rows, hipk::Epilogue ep) {
++  if (bf16.data != nullptr)
++    hipk::ProjectBF16(st, bf16, x, ldx, y, ldy, rows, ep, false);
++  else
++    hipk::GemvQ8(st, q8, x, ldx, y, ldy, rows, ep);
++}
++
++void GemmProjectionF16Out(hipStream_t st, const hipk::Q8Matrix& q8,
++                          const hipk::DenseMatrix& bf16, const float* x,
++                          int ldx, _Float16* y, int ldy, int rows) {
++  if (bf16.data != nullptr)
++    hipk::ProjectBF16(st, bf16, x, ldx, y, ldy, rows,
++                     hipk::Epilogue::kStore, true, false, true);
++  else
++    hipk::GemmQ8(st, q8, x, ldx, y, ldy, rows);
++}
++
++void UpDownF16(hipStream_t st, const hipk::Q8Matrix& up,
++               const hipk::Q8Matrix& down,
++               const hipk::DenseMatrix& up_bf16,
++               const hipk::DenseMatrix& down_bf16,
++               const float* x, float* hid, float* y, int rows) {
++  if (up_bf16.data == nullptr && down_bf16.data == nullptr) {
++    UpDownF16(st, up, down, x, hid, y, rows);
++    return;
++  }
++  if (up_bf16.data == nullptr || down_bf16.data == nullptr)
++    throw std::logic_error("nemochonk: mixed FFN projection formats");
++  hipk::ProjectBF16(st, up_bf16, x, kLdE, hid, kLdHid, rows,
++                   hipk::Epilogue::kRelu2, true, true, true);
++  hipk::ProjectBF16(st, down_bf16, hid, kLdHid, y, kLdU, rows,
++                   hipk::Epilogue::kStore, true, true, false);
++}
++
+ std::size_t Q8Bytes(std::size_t n, std::size_t k) {
+   const std::size_t ldq =
+       static_cast<std::size_t>(hipk::Q8RowStride(static_cast<int>(k)));
+@@ -239,6 +346,101 @@ public:
+     AddQ8Rows(m, 0, t);
+     return m;
+   }
++
++  // Native BF16 weights: contiguous rows, no quantization or repacking.
++  void PlanBF16(int n, int k) {
++    PlanBytes(BF16Bytes(n, k));
++  }
++
++  hipk::DenseMatrix NewBF16(int n, int k) {
++    hipk::DenseMatrix m;
++    m.n = n;
++    m.k = k;
++    m.bf16 = true;
++    m.data = Take(BF16Bytes(n, k));
++    return m;
++  }
++
++  void AddBF16Rows(const hipk::DenseMatrix& m, int row0, Tensor t) {
++    const auto shape = BF16Shape(t);
++
++    if (!m.bf16 || m.data == nullptr ||
++        m.k != shape.k || m.n <= 0 ||
++        row0 < 0 || row0 > m.n ||
++        shape.n > m.n - row0)
++      throw std::runtime_error("nemochonk: invalid BF16 row range");
++
++    auto* dst = const_cast<std::uint8_t*>(
++        static_cast<const std::uint8_t*>(m.data));
++
++    const std::size_t offset =
++        static_cast<std::size_t>(row0) * m.k * sizeof(std::uint16_t);
++
++    // Upload directly to the final device arena, bypassing kStaging.
++    Queue(t->data, t->size_bytes, dst + offset);
++  }
++
++  hipk::DenseMatrix BF16(Tensor t) {
++    const auto shape = BF16Shape(t);
++    auto m = NewBF16(shape.n, shape.k);
++    AddBF16Rows(m, 0, t);
++    return m;
++  }
++
++
++  void PlanProjection(Tensor t) {
++    if (t == nullptr)
++      throw std::runtime_error("nemochonk: missing projection");
++
++    if (t->type == core::GgmlType::kBF16) {
++      const auto shape = BF16Shape(t);
++      PlanBF16(shape.n, shape.k);
++    } else if (t->type == core::GgmlType::kQ8_0) {
++      PlanQ8(t->ElementCount() / t->dimensions[0], t->dimensions[0]);
++    } else {
++      throw std::runtime_error("nemochonk: unsupported projection");
++    }
++  }
++
++  void UploadProjection(Tensor t, hipk::Q8Matrix& q8,
++                        hipk::DenseMatrix& bf16) {
++    if (t == nullptr)
++      throw std::runtime_error("nemochonk: missing projection");
++
++    if (t->type == core::GgmlType::kBF16) {
++      bf16 = BF16(t);
++    } else if (t->type == core::GgmlType::kQ8_0) {
++      q8 = Q8(t);
++    } else {
++      throw std::runtime_error("nemochonk: unsupported projection");
++    }
++  }
++
++  hipk::DenseMatrix FusedBF16(
++      std::initializer_list<Tensor> parts, int k, bool plan) {
++    int n = 0;
++    for (auto t : parts) {
++      const auto shape = BF16Shape(t);
++      if (shape.k != k ||
++          shape.n > std::numeric_limits<int>::max() - n)
++        throw std::runtime_error("nemochonk: invalid fused BF16 shape");
++      n += shape.n;
++    }
++
++    if (plan) {
++      PlanBF16(n, k);
++      return {};
++    }
++
++    auto m = NewBF16(n, k);
++    int row = 0;
++    for (auto t : parts) {
++      AddBF16Rows(m, row, t);
++      row += BF16Shape(t).n;
++    }
++    return m;
++  }
++
+   hipk::Mxfp4Experts Mxfp4(Tensor t, bool pairs) {
+     hipk::Mxfp4Experts m;
+     m.k = static_cast<int>(t->dimensions[0]);
+@@ -325,6 +527,48 @@ public:
+   }
+ 
+ private:
++  static std::size_t BF16Bytes(int n, int k) {
++    if (n <= 0 || k <= 0)
++      throw std::runtime_error("nemochonk: invalid BF16 matrix shape");
++
++    const auto rows = static_cast<std::size_t>(n);
++    const auto cols = static_cast<std::size_t>(k);
++
++    if (rows > std::numeric_limits<std::size_t>::max() /
++                   cols / sizeof(std::uint16_t))
++      throw std::overflow_error("nemochonk: BF16 matrix size overflow");
++
++    return rows * cols * sizeof(std::uint16_t);
++  }
++
++  static hipk::DenseMatrix BF16Shape(Tensor t) {
++    if (t == nullptr ||
++        t->type != core::GgmlType::kBF16 ||
++        !t->sized || t->data == nullptr ||
++        t->dimensions.size() < 2 ||
++        t->dimensions[0] == 0)
++      throw std::runtime_error("nemochonk: invalid BF16 tensor");
++
++    const auto elements = t->ElementCount();
++    const auto k = t->dimensions[0];
++    const auto n = elements / k;
++
++    if (elements == 0 || elements % k != 0 ||
++        n > std::numeric_limits<int>::max() ||
++        k > std::numeric_limits<int>::max())
++      throw std::runtime_error("nemochonk: invalid BF16 dimensions");
++
++    hipk::DenseMatrix m;
++    m.n = static_cast<int>(n);
++    m.k = static_cast<int>(k);
++    m.bf16 = true;
++
++    if (t->size_bytes != BF16Bytes(m.n, m.k))
++      throw std::runtime_error("nemochonk: invalid BF16 payload size");
++
++    return m;
++  }
++
+   static constexpr std::size_t kStaging = std::size_t{1} << 30;
+ 
+   void Queue(const void* src, std::size_t bytes, void* dev,
+@@ -376,6 +620,85 @@ std::size_t Bytes(Tensor t) {
+   return t == nullptr ? 0 : t->size_bytes;
+ }
+ 
++// Only benchmark-positive trunk groups. Fused raw rows follow the same
++// order as LoadBlock; each part has K divisible by 256, so stripes do not
++// cross part boundaries. Keep the original matrices for prefill/fallback.
++template<class F>
++void ForPackedBlock(const BlockWeights& w, DeviceBlock& d, F&& f) {
++  if (w.kind.mixer == Mixer::kGdp) {
++    const auto& g = w.gdp;
++    f(d.gdp_proj_bf16, d.gdp_proj_packed,
++      std::initializer_list<Tensor>{g.q, g.k, g.v, g.gate, g.alpha, g.beta});
++    f(d.gdp_out_bf16, d.gdp_out_packed, std::initializer_list<Tensor>{g.out});
++  } else {
++    const auto& m = w.mqa;
++    f(d.mqa_proj_bf16, d.mqa_proj_packed,
++      std::initializer_list<Tensor>{m.q, m.k, m.v, m.idx_k});
++  }
++  if (w.kind.ffn == Ffn::kDense)
++    f(d.dense_up_bf16, d.dense_up_packed,
++      std::initializer_list<Tensor>{w.dense.up});
++}
++
++std::size_t PackedCount(std::initializer_list<Tensor> parts) {
++  std::size_t count = 0, k = 0;
++  for (Tensor t : parts) {
++    if (!t || t->type != core::GgmlType::kBF16 || !t->sized || !t->data ||
++        t->dimensions[0] == 0 || t->dimensions[0] % 256 != 0 ||
++        t->ElementCount() % t->dimensions[0] != 0 ||
++        t->size_bytes != t->ElementCount() * sizeof(std::uint16_t) ||
++        (k != 0 && k != t->dimensions[0]))
++      throw std::logic_error("nemochonk: invalid packed projection part");
++    k = t->dimensions[0];
++    count += t->ElementCount();
++  }
++  return count;
++}
++
++void PreparePackedBlock(WeightLoader& L, const BlockWeights& w, DeviceBlock& d,
++                        bool plan) {
++  ForPackedBlock(w, d, [&](const hipk::DenseMatrix& raw,
++      hipk::PackedBF16Matrix& p, std::initializer_list<Tensor> parts) {
++    const auto count = PackedCount(parts);
++    if (plan) {
++      L.PlanBytes(count);
++      L.PlanBytes(count / 2);
++      L.PlanBytes(count / 256);
++    } else {
++      if (!raw.data || !raw.bf16 || raw.n <= 0 || raw.k <= 0 ||
++          raw.k != static_cast<int>((*parts.begin())->dimensions[0]) ||
++          static_cast<std::size_t>(raw.n) * raw.k != count)
++        throw std::logic_error("nemochonk: packed projection shape");
++      p.raw = raw;
++      p.mantissa = static_cast<std::uint32_t*>(L.Take(count));
++      p.exponent = static_cast<std::uint32_t*>(L.Take(count / 2));
++      p.base = static_cast<std::uint8_t*>(L.Take(count / 256));
++    }
++  });
++}
++
++void BuildPackedBlock(hipStream_t stream, const BlockWeights& w, DeviceBlock& d,
++                      std::size_t& matrices, std::size_t& bytes) {
++  ForPackedBlock(w, d, [&](const hipk::DenseMatrix& raw,
++      hipk::PackedBF16Matrix& p, std::initializer_list<Tensor> parts) {
++    std::size_t offset = 0;
++    for (Tensor t : parts) {
++      hipk::PackedBF16Matrix part = p;
++      part.raw.data = static_cast<const std::uint16_t*>(raw.data) + offset;
++      part.raw.n = static_cast<int>(t->ElementCount() / raw.k);
++      part.mantissa += offset / 4;
++      part.exponent += offset / 8;
++      part.base += offset / 256;
++      BuildPackedHead(stream, t, part, false);
++      offset += t->ElementCount();
++    }
++    if (offset != static_cast<std::size_t>(raw.n) * raw.k)
++      throw std::logic_error("nemochonk: packed projection size mismatch");
++    ++matrices;
++    bytes += offset + offset / 2 + offset / 256;
++  });
++}
++
+ /// Plans (`plan` true) or uploads one block. With `stream_experts` the
+ /// routed experts stay in the files: only their shapes are kept.
+ void LoadBlock(WeightLoader& L, const BlockWeights& w, bool plan,
+@@ -390,29 +713,44 @@ void LoadBlock(WeightLoader& L, const BlockWeights& w, bool plan,
+     }
+     return L.F32(t);
+   };
+-  auto q8 = [&](Tensor t) -> hipk::Q8Matrix {
+-    if (plan) {
+-      L.PlanQ8(t->ElementCount() / t->dimensions[0], t->dimensions[0]);
+-      return {};
+-    }
+-    return L.Q8(t);
++  auto projection = [&](Tensor t, hipk::Q8Matrix& q8,
++                        hipk::DenseMatrix& bf16) {
++    if (plan)
++      L.PlanProjection(t);
++    else
++      L.UploadProjection(t, q8, bf16);
+   };
++
+   auto fused = [&](std::initializer_list<Tensor> parts,
+-                   int k) -> hipk::Q8Matrix {
++                   int k, hipk::Q8Matrix& q8,
++                   hipk::DenseMatrix& bf16) {
++    if (parts.size() == 0 || *parts.begin() == nullptr)
++      throw std::runtime_error("nemochonk: missing fused projection");
++
++    if ((*parts.begin())->type == core::GgmlType::kBF16) {
++      bf16 = L.FusedBF16(parts, k, plan);
++      return;
++    }
++
+     int n = 0;
+-    for (auto t : parts)
++    for (auto t : parts) {
++      if (t == nullptr || t->type != core::GgmlType::kQ8_0)
++        throw std::runtime_error("nemochonk: invalid fused Q8 projection");
+       n += static_cast<int>(t->ElementCount() / t->dimensions[0]);
++    }
++
+     if (plan) {
+       L.PlanQ8(n, k);
+-      return {};
++      return;
+     }
++
+     auto m = L.NewQ8(n, k);
+     int row = 0;
+     for (auto t : parts) {
+       L.AddQ8Rows(m, row, t);
+       row += static_cast<int>(t->ElementCount() / t->dimensions[0]);
+     }
+-    return m;
++    q8 = m;
+   };
+   // Down experts paired: decode reads only the pairs of nonzero inputs.
+   auto mx = [&](Tensor t, bool pairs) -> hipk::Mxfp4Experts {
+@@ -445,17 +783,19 @@ void LoadBlock(WeightLoader& L, const BlockWeights& w, bool plan,
+   d.hc_attn_mix = f32(w.hc_attn.mix);
+   if (w.kind.mixer == Mixer::kGdp) {
+     const auto& g = w.gdp;
+-    d.gdp_proj = fused({g.q, g.k, g.v, g.gate, g.alpha, g.beta}, C::kEmbd);
+-    d.gdp_out = q8(g.out);
++    fused({g.q, g.k, g.v, g.gate, g.alpha, g.beta}, C::kEmbd,
++          d.gdp_proj, d.gdp_proj_bf16);
++    projection(g.out, d.gdp_out, d.gdp_out_bf16);
+     d.gdp_conv = f32(g.conv);
+     d.gdp_a = f32(g.a);
+     d.gdp_dt_bias = f32(g.dt_bias);
+     d.gdp_norm = f32(g.norm);
+   } else {
+     const auto& m = w.mqa;
+-    d.mqa_proj = fused({m.q, m.k, m.v, m.idx_k}, C::kEmbd);
+-    d.mqa_out = q8(m.out);
+-    d.idx_q_b = q8(m.idx_q_b);
++    fused({m.q, m.k, m.v, m.idx_k}, C::kEmbd,
++          d.mqa_proj, d.mqa_proj_bf16);
++    projection(m.out, d.mqa_out, d.mqa_out_bf16);
++    projection(m.idx_q_b, d.idx_q_b, d.idx_q_b_bf16);
+     d.idx_k_norm = f32(m.idx_k_norm);
+     d.idx_k_norm_b = f32(m.idx_k_norm_b);
+     d.idx_q_norm = f32(m.idx_q_norm);
+@@ -469,8 +809,8 @@ void LoadBlock(WeightLoader& L, const BlockWeights& w, bool plan,
+   d.hc_ffn_write = f32(w.hc_ffn.write);
+   d.hc_ffn_mix = f32(w.hc_ffn.mix);
+   if (w.kind.ffn == Ffn::kDense) {
+-    d.dense_up = q8(w.dense.up);
+-    d.dense_down = q8(w.dense.down);
++    projection(w.dense.up, d.dense_up, d.dense_up_bf16);
++    projection(w.dense.down, d.dense_down, d.dense_down_bf16);
+     return;
+   }
+   const auto& m = w.moe;
+@@ -478,13 +818,13 @@ void LoadBlock(WeightLoader& L, const BlockWeights& w, bool plan,
+   d.pre_exp_norm = f32(m.pre_exp_norm);
+   d.router = dense(m.router);
+   d.router_bias = f32(m.router_bias);
+-  d.latent_down = q8(m.latent_down);
+-  d.latent_up = q8(m.latent_up);
++  projection(m.latent_down, d.latent_down, d.latent_down_bf16);
++  projection(m.latent_up, d.latent_up, d.latent_up_bf16);
+   d.routed_norm = f32(m.routed_norm);
+   d.up_exps = mx(m.up_exps, false);
+   d.down_exps = mx(m.down_exps, true);
+-  d.up_shexp = q8(m.up_shexp);
+-  d.down_shexp = q8(m.down_shexp);
++  projection(m.up_shexp, d.up_shexp, d.up_shexp_bf16);
++  projection(m.down_shexp, d.down_shexp, d.down_shexp_bf16);
+ }
+ 
+ template<class T>
+@@ -880,7 +1220,7 @@ std::unique_ptr<Engine> Engine::Load(
+                               core::GgufReader::OpenFile(model, &why));
+     if (!e->reader_)
+       throw std::runtime_error(why + ": " + model);
+-    auto bound = TrunkWeights::Bind(*e->reader_, &why);
++    auto bound = TrunkWeights::Bind(*e->reader_, &why, true);
+     if (!bound)
+       throw std::runtime_error(why);
+     const TrunkWeights& w = *bound;
+@@ -910,15 +1250,88 @@ std::unique_ptr<Engine> Engine::Load(
+           "side stream");
+     e->side_concurrent_ = hipk::StreamsConcurrent(e->stream_, e->side_);
+ 
+-    // Plan.
++    // Native BF16 sparse down is opt-in. Verify the actual mapped weight
++    // bits before allowing zero skipping (zero times NaN/Inf is not zero).
++    // Retain the row layout for prompt passes and wider verification batches.
++    const char* sparse_env = std::getenv("GUFO_BF16_SPARSE_DOWN");
++    const bool sparse_enabled = sparse_env && sparse_env[0] == '1' &&
++                                sparse_env[1] == '\0';
++    std::vector<Tensor> sparse_down(w.blocks.size(), nullptr);
++    std::size_t sparse_count = 0, sparse_bytes = 0;
++    const std::size_t sparse_scratch =
++        hipk::ColGemvScratchBytes(static_cast<int>(Config::kEmbd));
++    if (sparse_enabled) {
++      for (std::size_t i = 0; i < w.blocks.size(); ++i) {
++        const auto& b = w.blocks[i];
++        const Tensor t = b.kind.ffn == Ffn::kDense ? b.dense.down
++                       : b.kind.ffn == Ffn::kMoe ? b.moe.down_shexp : nullptr;
++        if (!t || t->type != core::GgmlType::kBF16 || !t->sized ||
++            !t->data || t->dimensions.size() != 2 ||
++            t->dimensions[1] != Config::kEmbd ||
++            (t->dimensions[0] != 4096 && t->dimensions[0] != 12288) ||
++            t->size_bytes != t->dimensions[0] * t->dimensions[1] *
++                                 sizeof(std::uint16_t))
++          continue;
++        const auto* raw = reinterpret_cast<const unsigned char*>(t->data);
++        bool finite = true;
++        for (std::size_t off = 0; off < t->size_bytes; off += 2) {
++          std::uint16_t bits;
++          std::memcpy(&bits, raw + off, sizeof(bits));
++          if ((bits & 0x7f80u) == 0x7f80u) {
++            finite = false;
++            break;
++          }
++        }
++        if (!finite) {
++          std::fprintf(stderr, "BF16_SPARSE_DOWN skip_nonfinite block=%zu\n", i);
++          continue;
++        }
++        sparse_down[i] = t;
++        ++sparse_count;
++        sparse_bytes += t->size_bytes;
++      }
++    }
++
++    // Keep the raw head for MTP gathers and larger batches. Account for the
++    // complete auxiliary representation before deciding expert residency.
++    const char* packed_env = std::getenv("GUFO_BF16_PACKED_HEAD");
++    const std::size_t head_count =
++        static_cast<std::size_t>(Config::kVocab) * Config::kEmbd;
++    const bool packed_head = packed_env && packed_env[0] == '1' &&
++        packed_env[1] == '\0' && w.output &&
++        w.output->type == core::GgmlType::kBF16 && w.output->sized &&
++        w.output->data && w.output->ElementCount() == head_count &&
++        w.output->size_bytes == head_count * sizeof(std::uint16_t);
++
++    const char* projections_env = std::getenv("GUFO_BF16_PACKED_PROJECTIONS");
++    const bool packed_projections = projections_env &&
++        projections_env[0] == '1' && projections_env[1] == '\0' &&
++        w.projection_format == ProjectionFormat::kBF16;
++
++    // Plan (including optional column copies and per-stream scratch).
+     const auto plan = [&](WeightLoader& P, bool stream) {
+       DeviceBlock scratch;
+-      for (const auto& b : w.blocks)
++      for (const auto& b : w.blocks) {
+         LoadBlock(P, b, true, &scratch, stream);
+-      P.PlanQ8(Config::kVocab, Config::kEmbd);  // token_embd
+-      P.PlanQ8(Config::kVocab, Config::kEmbd);  // output
++        if (packed_projections)
++          PreparePackedBlock(P, b, scratch, true);
++      }
++      P.PlanProjection(w.token_embd);
++      P.PlanProjection(w.output);
++      if (packed_head) {
++        P.PlanBytes(head_count);
++        P.PlanBytes(head_count / 2);
++        P.PlanBytes(head_count / 256);
++      }
+       P.PlanBytes(Bytes(w.output_norm));
+       P.PlanBytes(Bytes(w.hc_head_read));
++      if (sparse_count != 0) {
++        for (Tensor t : sparse_down)
++          if (t)
++            P.PlanBytes(t->size_bytes);
++        P.PlanBytes(sparse_scratch);
++        P.PlanBytes(sparse_scratch);
++      }
+     };
+     bool stream = streaming.stream == true || streaming.cache_bytes != 0;
+     if (!stream) {
+@@ -957,14 +1370,57 @@ std::unique_ptr<Engine> Engine::Load(
+     for (std::size_t i = 0; i < w.blocks.size(); ++i) {
+       DeviceBlock& b = e->blocks_[i];
+       LoadBlock(L, w.blocks[i], false, &b, stream);
++      if (packed_projections)
++        PreparePackedBlock(L, w.blocks[i], b, false);
+       if (stream && b.kind.ffn == Ffn::kMoe)
+         b.moe_layer = e->moe_layers_++;
+     }
+-    e->token_embd_ = L.Q8(w.token_embd);
+-    e->output_ = L.Q8(w.output);
++    L.UploadProjection(w.token_embd, e->token_embd_, e->token_embd_bf16_);
++    L.UploadProjection(w.output, e->output_, e->output_bf16_);
++    if (packed_head) {
++      if (e->output_bf16_.n != Config::kVocab ||
++          e->output_bf16_.k != Config::kEmbd)
++        throw std::logic_error("nemochonk: packed head shape");
++      e->output_packed_bf16_.raw = e->output_bf16_;
++      e->output_packed_bf16_.mantissa = static_cast<std::uint32_t*>(L.Take(head_count));
++      e->output_packed_bf16_.exponent = static_cast<std::uint32_t*>(L.Take(head_count / 2));
++      e->output_packed_bf16_.base = static_cast<std::uint8_t*>(L.Take(head_count / 256));
++    }
+     e->output_norm_ = L.F32(w.output_norm);
+     e->hc_head_read_ = L.F32(w.hc_head_read);
++    if (sparse_count != 0) {
++      for (std::size_t i = 0; i < sparse_down.size(); ++i)
++        if (sparse_down[i])
++          e->blocks_[i].down_col_bf16 = static_cast<std::uint16_t*>(
++              L.Take(sparse_down[i]->size_bytes));
++      e->col_bf16_main_ = static_cast<float*>(L.Take(sparse_scratch));
++      e->col_bf16_side_ = static_cast<float*>(L.Take(sparse_scratch));
++    }
+     L.Finish();
++    if (packed_head)
++      BuildPackedHead(e->stream_, w.output, e->output_packed_bf16_);
++    if (packed_projections) {
++      std::size_t matrices = 0, bytes = 0;
++      for (std::size_t i = 0; i < w.blocks.size(); ++i)
++        BuildPackedBlock(e->stream_, w.blocks[i], e->blocks_[i], matrices, bytes);
++      std::fprintf(stderr, "BF16_PACKED_PROJECTIONS enabled matrices=%zu extra_bytes=%zu roundtrip=PASS\n",
++                   matrices, bytes);
++    }
++    if (sparse_count != 0) {
++      for (auto& b : e->blocks_) {
++        if (!b.down_col_bf16)
++          continue;
++        const auto& down = b.kind.ffn == Ffn::kDense ? b.dense_down_bf16
++                                                     : b.down_shexp_bf16;
++        hipk::BuildColBF16(e->stream_, down,
++                           const_cast<std::uint16_t*>(b.down_col_bf16));
++        Check(hipGetLastError(), "BF16 column build");
++      }
++      Check(hipStreamSynchronize(e->stream_), "BF16 column build");
++      std::fprintf(stderr,
++                   "BF16_SPARSE_DOWN enabled blocks=%zu extra_bytes=%zu\n",
++                   sparse_count, sparse_bytes + 2 * sparse_scratch);
++    }
+     for (DeviceBlock& b : e->blocks_)
+       if (b.moe_layer < 0)
+         e->CheckMoeFold(b);
+@@ -1036,7 +1492,7 @@ std::unique_ptr<Engine> Engine::Load(
+           static_cast<std::size_t>(kMaxVerifyRows) * C::kEmbd, "MTP hidden");
+       // Drafts rank the vocabulary with the signs of the output head's
+       // strongest columns (1 bit a weight) and rescore the best kShortlist
+-      // rows in Q8; every draft is still verified against the whole Q8 head.
++      // rows in the native trunk format; verification uses the trunk head.
+       constexpr auto kSignWords =
+           static_cast<std::size_t>(C::kVocab) * (hipk::kSignDims / 32);
+       e->sign_bits_ = Alloc<std::uint32_t>(kSignWords, "sign head");
+@@ -1044,7 +1500,10 @@ std::unique_ptr<Engine> Engine::Load(
+       e->sign_dims_ = Alloc<std::int32_t>(hipk::kSignDims, "sign head");
+       {
+         std::vector<float> energy(C::kEmbd);
+-        hipk::ColumnEnergy(e->stream_, e->output_, e->mtp_hidden_);
++        if (e->output_bf16_.data != nullptr)
++          hipk::ColumnEnergy(e->stream_, e->output_bf16_, e->mtp_hidden_);
++        else
++          hipk::ColumnEnergy(e->stream_, e->output_, e->mtp_hidden_);
+         Check(hipMemcpyAsync(energy.data(), e->mtp_hidden_,
+                              energy.size() * sizeof(float),
+                              hipMemcpyDeviceToHost, e->stream_),
+@@ -1062,8 +1521,12 @@ std::unique_ptr<Engine> Engine::Load(
+               "sign head");
+         Check(hipStreamSynchronize(e->stream_), "sign head");
+       }
+-      hipk::BuildSignMatrix(e->stream_, e->output_, e->sign_dims_,
+-                            e->sign_bits_, e->sign_scale_);
++      if (e->output_bf16_.data != nullptr)
++        hipk::BuildSignMatrix(e->stream_, e->output_bf16_, e->sign_dims_,
++                              e->sign_bits_, e->sign_scale_);
++      else
++        hipk::BuildSignMatrix(e->stream_, e->output_, e->sign_dims_,
++                              e->sign_bits_, e->sign_scale_);
+       e->sign_head_ = {e->sign_bits_, e->sign_scale_, e->sign_dims_,
+                        static_cast<int>(C::kVocab)};
+       // Lane i of a batched draft at i (the single-session draft: lane 0).
+@@ -1079,9 +1542,8 @@ std::unique_ptr<Engine> Engine::Load(
+                        kDraftHidden * 4;
+       e->mtp_loaded_ = true;
+     }
+-    // Greedy and min-p rows (decode, batched decode, verification) screen
+-    // the head with its two-bit sketch.
+-    {
++    // The existing screening kernel is Q8-only. BF16 uses full logits.
++    if (e->output_bf16_.data == nullptr) {
+       using C = Config;
+       const int n = static_cast<int>(C::kVocab), k = static_cast<int>(C::kEmbd);
+       auto* sketch = Alloc<std::byte>(hipk::ScreenBytes(n, k), "screen head");
+@@ -1440,6 +1902,61 @@ void Engine::Mm(Scratch& sc, const hipk::Q8Matrix& w, const float* x, int ldx,
+     hipk::GemvQ8(stream_, w, x, ldx, y, ldy, rows, ep);
+ }
+ 
++void Engine::Mm(Scratch& sc, const hipk::Q8Matrix& q8,
++                const hipk::DenseMatrix& bf16, const float* x, int ldx,
++                float* y, int ldy, int rows, hipk::Epilogue ep,
++                const hipk::PackedBF16Matrix* packed) {
++  if (bf16.data != nullptr)
++    hipk::ProjectBF16(stream_, bf16, x, ldx, y, ldy, rows, ep, sc.prefill,
++                     false, false, packed);
++  else
++    Mm(sc, q8, x, ldx, y, ldy, rows, ep);
++}
++
++void Engine::MmRead(Scratch& sc, const hipk::Q8Matrix& q8,
++                    const hipk::DenseMatrix& bf16, const float* x, bool x_f16,
++                    int ldx, float* y, int ldy, int rows, hipk::Epilogue ep,
++                    const hipk::PackedBF16Matrix* packed) {
++  if (bf16.data != nullptr)
++    hipk::ProjectBF16(stream_, bf16, x, ldx, y, ldy, rows, ep, sc.prefill,
++                     x_f16, false, packed);
++  else
++    MmRead(sc, q8, x, x_f16, ldx, y, ldy, rows, ep);
++}
++
++void Engine::Down(Scratch& sc, const DeviceBlock& b, const hipk::Q8Matrix& q8,
++                  const hipk::DenseMatrix& bf16, int rows, hipStream_t st) {
++  if (bf16.data == nullptr) {
++    Down(sc, b, q8, rows, st);
++    return;
++  }
++  if (st == nullptr)
++    st = stream_;
++  // Only the ReLU2 down matrix of this block has a column copy. The
++  // sparse benchmark validated FP32 input/output, 1..4 rows, same lane
++  // and reduction order. Keep prefill, MTP Q8 and wider batches unchanged.
++  const auto& down = b.kind.ffn == Ffn::kDense ? b.dense_down_bf16
++                                               : b.down_shexp_bf16;
++  float* scratch = st == stream_ ? col_bf16_main_
++                 : st == side_ ? col_bf16_side_ : nullptr;
++  if (!sc.prefill && b.down_col_bf16 && scratch && rows >= 1 &&
++      rows <= hipk::kColGemvTokens && rows <= 4 &&
++      bf16.data == down.data && bf16.n == down.n && bf16.k == down.k &&
++      bf16.bf16 && bf16.n == Config::kEmbd &&
++      (bf16.k == 4096 || bf16.k == 12288) &&
++      kLdHid >= bf16.k && kLdU >= bf16.n &&
++      kLdHid % 4 == 0 && kLdU % 4 == 0 &&
++      reinterpret_cast<std::uintptr_t>(sc.hid) % 16 == 0 &&
++      reinterpret_cast<std::uintptr_t>(sc.upd) % 16 == 0 &&
++      reinterpret_cast<std::uintptr_t>(bf16.data) % 16 == 0) {
++    hipk::ColGemvBF16(st, b.down_col_bf16, bf16.n, bf16.k,
++                      sc.hid, kLdHid, sc.upd, kLdU, rows, scratch);
++    return;
++  }
++  hipk::ProjectBF16(st, bf16, sc.hid, kLdHid, sc.upd, kLdU, rows,
++                    hipk::Epilogue::kStore, sc.prefill);
++}
++
+ void Engine::Down(Scratch& sc, const DeviceBlock& b, const hipk::Q8Matrix& w,
+                   int rows, hipStream_t st) {
+   if (st == nullptr)
+@@ -1464,6 +1981,19 @@ void Engine::Down(Scratch& sc, const DeviceBlock& b, const hipk::Q8Matrix& w,
+ 
+ void Engine::Head(Scratch& sc, const float* x, float* logits, int rows,
+                   std::optional<float> screen) {
++  if (output_bf16_.data != nullptr) {
++    if (output_packed_bf16_.base && rows >= 1 && rows <= 7 &&
++        reinterpret_cast<std::uintptr_t>(x) % 16 == 0 &&
++        reinterpret_cast<std::uintptr_t>(logits) % 16 == 0) {
++      hipk::GemvPackedBF16(stream_, output_packed_bf16_, x, Config::kEmbd,
++                          logits, Config::kVocab, rows);
++      return;
++    }
++    hipk::ProjectBF16(stream_, output_bf16_, x, Config::kEmbd, logits,
++                     Config::kVocab, rows, hipk::Epilogue::kStore,
++                     sc.prefill && rows > kMaxBatchRows);
++    return;
++  }
+   if (screen && screen_head_.first != nullptr && rows <= kMaxBatchRows) {
+     for (int r = 0; r < rows; r += hipk::kScreenRows)
+       hipk::ScreenHead(
+@@ -1500,8 +2030,18 @@ void Engine::MqaStoreKv(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
+   using C = Config;
+   const hipStream_t st = stream_;
+   if (with_q) {
+-    Mm(sc, b.mqa_proj, xa, kLdE, sc.proj, Fused::kMqaRows, rows,
+-       hipk::Epilogue::kStore);
++    Mm(sc, b.mqa_proj, b.mqa_proj_bf16, xa, kLdE, sc.proj, Fused::kMqaRows, rows,
++       hipk::Epilogue::kStore, &b.mqa_proj_packed);
++  } else if (b.mqa_proj_bf16.data != nullptr) {
++    auto kv = b.mqa_proj_bf16;
++    if (kv.n != Fused::kMqaRows || kv.k != C::kEmbd)
++      throw std::logic_error("nemochonk: invalid BF16 MQA projection");
++    kv.data = static_cast<const std::uint16_t*>(kv.data) +
++              static_cast<std::size_t>(Fused::kMqaK) * kv.k;
++    kv.n = Fused::kMqaRows - Fused::kMqaK;
++    hipk::ProjectBF16(st, kv, xa, kLdE, sc.proj + Fused::kMqaK,
++                      Fused::kMqaRows, rows, hipk::Epilogue::kStore,
++                      sc.prefill);
+   } else {
+     // Rows [kMqaK, kMqaRows) of the fused matrix: each output row's
+     // arithmetic does not depend on which rows a call computes.
+@@ -1553,7 +2093,7 @@ void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
+   if (sparse) {
+     // Prompt passes pad the query rows (hipk::ActStride): rows a multiple of
+     // 4 KiB apart share the GEMM's cache sets (1.5 -> 0.4 ms at 4,096 rows).
+-    Mm(sc, b.idx_q_b, sc.xq, sc.prefill ? kLdE : C::kEmbd, sc.iq,
++    Mm(sc, b.idx_q_b, b.idx_q_b_bf16, sc.xq, sc.prefill ? kLdE : C::kEmbd, sc.iq,
+        C::kIdxDim * C::kIdxHeads, rows, hipk::Epilogue::kStore);
+     if (side)
+       Check(hipStreamWaitEvent(st, idx_ev_, 0), "indexer weights");
+@@ -1628,7 +2168,7 @@ void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
+     hipk::Attention(st, sc.proj, Fused::kMqaRows, m.k, m.v, p0, rows,
+                     sparse ? sc.sel : nullptr, sparse ? sc.count : nullptr,
+                     C::kIdxTopK, sc.o, kLdQ, sc.score, sc.tree_mode, waits_);
+-  Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
++  Mm(sc, b.mqa_out, b.mqa_out_bf16, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
+ }
+ 
+ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows) {
+@@ -1658,8 +2198,8 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows) {
+                     rows);
+     Check(hipEventRecord(idx_ev_, idx_side_), "indexer weights");
+   }
+-  Mm(sc, b.mqa_proj, sc.xa, kLdE, sc.proj, Fused::kMqaRows, rows,
+-     hipk::Epilogue::kStore);
++  Mm(sc, b.mqa_proj, b.mqa_proj_bf16, sc.xa, kLdE, sc.proj, Fused::kMqaRows, rows,
++     hipk::Epilogue::kStore, &b.mqa_proj_packed);
+   // Every lane's K/V/index rows (and the indexer query's LayerNorm) in one
+   // launch.
+   static_assert(kMaxVerifyBatch <= hipk::kMqaMaxLanes &&
+@@ -1683,7 +2223,7 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows) {
+       caches, rows, b.idx_k_norm, b.idx_k_norm_b, sc.xa, kLdE, b.idx_q_norm,
+       b.idx_q_norm_b, any_sparse ? sc.xq : nullptr, config_.ln_eps);
+   if (any_sparse) {
+-    Mm(sc, b.idx_q_b, sc.xq, C::kEmbd, sc.iq, C::kIdxDim * C::kIdxHeads, rows,
++    Mm(sc, b.idx_q_b, b.idx_q_b_bf16, sc.xq, C::kEmbd, sc.iq, C::kIdxDim * C::kIdxHeads, rows,
+        hipk::Epilogue::kStore);
+     if (side)
+       Check(hipStreamWaitEvent(st, idx_ev_, 0), "indexer weights");
+@@ -1813,7 +2353,7 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows) {
+                       row(sc.o, L.row0, kLdQ), kLdQ, sc.score, 0, waits_);
+     }
+   }
+-  Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
++  Mm(sc, b.mqa_out, b.mqa_out_bf16, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
+ }
+ 
+ const hipk::Q8Matrix* Engine::NextInput(const DeviceBlock& b) const {
+@@ -1862,7 +2402,7 @@ bool Engine::QueueExperts(const DeviceBlock& b, Scratch& sc, int rows,
+   // one-launch router that waits on its own blocks stalls beside the GDP
+   // mixer's grid.
+   Route(b, sc, rows, xs, side_);
+-  hipk::GemvQ8(side_, b.latent_down, xs, kLdE, sc.lat, Config::kLatent, rows,
++  GemvProjection(side_, b.latent_down, b.latent_down_bf16, xs, kLdE, sc.lat, Config::kLatent, rows,
+                hipk::Epilogue::kStore);
+   if (!routes_only) {
+     RunExperts(b, sc, rows, add_later);
+@@ -1883,7 +2423,7 @@ void Engine::RunExperts(const DeviceBlock& b, Scratch& sc, int rows,
+   hipk::MoeDown(side_, b.down_exps, sc.h, sc.ids, sc.wts, sc.yslot,
+                 b.routed_norm, sc.latn, kLdLat, config_.rms_eps, rows);
+   if (add_later) {
+-    hipk::GemvQ8(side_, b.latent_up, sc.latn, kLdLat, sc.lup, kLdU, rows,
++    GemvProjection(side_, b.latent_up, b.latent_up_bf16, sc.latn, kLdLat, sc.lup, kLdU, rows,
+                  hipk::Epilogue::kStore);
+     sc.upd_add = sc.lup;
+   }
+@@ -1935,7 +2475,7 @@ void Engine::OverlapExperts(const DeviceBlock& b, Scratch& sc, int rows,
+   const float eps = config_.rms_eps;
+   hipk::MoeCombineNorm(st, sc.yslot, sc.wts, b.routed_norm, p.latn, kLdLat, eps,
+                        rows, hit_ids);
+-  hipk::GemvQ8(st, b.latent_up, p.latn, kLdLat, p.upd, kLdU, rows,
++  GemvProjection(st, b.latent_up, b.latent_up_bf16, p.latn, kLdLat, p.upd, kLdU, rows,
+                hipk::Epilogue::kStore);
+   Check(hipStreamWaitEvent(st, join_ev_, 0), "shared expert join");
+   hipk::HcPeek2Read(st, sc.streams, rows, b.hc_attn_mix, b.hc_attn_write,
+@@ -2034,13 +2574,13 @@ void Engine::MoeFfn(const DeviceBlock& b, Scratch& sc, int rows,
+     // QueueExperts' experts run on side_: the shared expert here, then their
+     // latent_up, unless the block's last write adds it.
+     sc.routed = false;
+-    hipk::GemvQ8(st, b.up_shexp, xf, kLdE, sc.hid, kLdHid, rows,
++    GemvProjection(st, b.up_shexp, b.up_shexp_bf16, xf, kLdE, sc.hid, kLdHid, rows,
+                  hipk::Epilogue::kRelu2);
+-    Down(sc, b, b.down_shexp, rows);
++    Down(sc, b, b.down_shexp, b.down_shexp_bf16, rows);
+     PrefetchInput(b, rows);
+     Check(hipStreamWaitEvent(st, lat_ev_, 0), "routed experts");
+     if (sc.upd_add == nullptr)
+-      hipk::GemvQ8(st, b.latent_up, sc.latn, kLdLat, sc.upd, kLdU, rows,
++      GemvProjection(st, b.latent_up, b.latent_up_bf16, sc.latn, kLdLat, sc.upd, kLdU, rows,
+                    hipk::Epilogue::kAdd);
+     return;
+   }
+@@ -2056,12 +2596,12 @@ void Engine::MoeFfn(const DeviceBlock& b, Scratch& sc, int rows,
+   if (side) {
+     Check(hipEventRecord(fork_ev_, st), "shared expert fork");
+     Check(hipStreamWaitEvent(side_, fork_ev_, 0), "shared expert fork");
+-    hipk::GemvQ8(side_, b.latent_down, xs, kLdE, sc.lat, C::kLatent, rows,
++    GemvProjection(side_, b.latent_down, b.latent_down_bf16, xs, kLdE, sc.lat, C::kLatent, rows,
+                  hipk::Epilogue::kStore);
+     Check(hipEventRecord(lat_ev_, side_), "latent down");
+-    hipk::GemvQ8(side_, b.up_shexp, xf, kLdE, sc.hid, kLdHid, rows,
++    GemvProjection(side_, b.up_shexp, b.up_shexp_bf16, xf, kLdE, sc.hid, kLdHid, rows,
+                  hipk::Epilogue::kRelu2);
+-    Down(sc, b, b.down_shexp, rows, side_);
++    Down(sc, b, b.down_shexp, b.down_shexp_bf16, rows, side_);
+     Check(hipEventRecord(join_ev_, side_), "shared expert join");
+   }
+   // Prompt passes with resident experts: the latent down (lat) and the shared
+@@ -2075,9 +2615,11 @@ void Engine::MoeFfn(const DeviceBlock& b, Scratch& sc, int rows,
+   if (beside) {
+     Check(hipEventRecord(fork_ev_, st), "shared expert fork");
+     Check(hipStreamWaitEvent(side_, fork_ev_, 0), "shared expert fork");
+-    hipk::GemmQ8(side_, b.latent_down, xs, kLdE, lat16, C::kLatent, rows);
++    GemmProjectionF16Out(side_, b.latent_down, b.latent_down_bf16,
++                           xs, kLdE, lat16, C::kLatent, rows);
+     Check(hipEventRecord(lat_ev_, side_), "latent down");
+-    UpDownF16(side_, b.up_shexp, b.down_shexp, xf, sc.hid, sc.upd, rows);
++    UpDownF16(side_, b.up_shexp, b.down_shexp,
++                b.up_shexp_bf16, b.down_shexp_bf16, xf, sc.hid, sc.upd, rows);
+     Check(hipEventRecord(join_ev_, side_), "shared expert join");
+   }
+   const std::int32_t* ids = sc.ids;  // of the experts still to run
+@@ -2095,7 +2637,8 @@ void Engine::MoeFfn(const DeviceBlock& b, Scratch& sc, int rows,
+     if (beside)
+       Check(hipStreamWaitEvent(st, lat_ev_, 0), "latent down");
+     else
+-      hipk::GemmQ8(st, b.latent_down, xs, kLdE, lat16, C::kLatent, rows);
++      GemmProjectionF16Out(st, b.latent_down, b.latent_down_bf16,
++                           xs, kLdE, lat16, C::kLatent, rows);
+     hipk::MoeUpGemm(st, up_exps, lat16, sc.ids, sc.h, rows, sc.moe_scratch,
+                     fold(b.fold_up));
+     hipk::MoeDownGemm(st, down_exps, sc.h, sc.ids, sc.wts, sc.yslot, sc.lat,
+@@ -2104,7 +2647,7 @@ void Engine::MoeFfn(const DeviceBlock& b, Scratch& sc, int rows,
+     if (side) {
+       Check(hipStreamWaitEvent(st, lat_ev_, 0), "latent down");
+     } else {
+-      Mm(sc, b.latent_down, xs, kLdE, sc.lat, C::kLatent, rows,
++      Mm(sc, b.latent_down, b.latent_down_bf16, xs, kLdE, sc.lat, C::kLatent, rows,
+          hipk::Epilogue::kStore);
+     }
+     hipk::MoeUp(st, up_exps, sc.lat, ids, sc.h, rows);
+@@ -2120,13 +2663,14 @@ void Engine::MoeFfn(const DeviceBlock& b, Scratch& sc, int rows,
+   if (side || beside) {
+     Check(hipStreamWaitEvent(st, join_ev_, 0), "shared expert join");
+   } else if (xf_f16) {
+-    UpDownF16(st, b.up_shexp, b.down_shexp, xf, sc.hid, sc.upd, rows);
++    UpDownF16(st, b.up_shexp, b.down_shexp,
++                b.up_shexp_bf16, b.down_shexp_bf16, xf, sc.hid, sc.upd, rows);
+   } else {
+-    MmRead(sc, b.up_shexp, xf, xf_f16, kLdE, sc.hid, kLdHid, rows,
++    MmRead(sc, b.up_shexp, b.up_shexp_bf16, xf, xf_f16, kLdE, sc.hid, kLdHid, rows,
+            hipk::Epilogue::kRelu2);
+-    Down(sc, b, b.down_shexp, rows);
++    Down(sc, b, b.down_shexp, b.down_shexp_bf16, rows);
+   }
+-  MmRead(sc, b.latent_up, sc.latn, latn_f16, kLdLat, sc.upd, kLdU, rows,
++  MmRead(sc, b.latent_up, b.latent_up_bf16, sc.latn, latn_f16, kLdLat, sc.upd, kLdU, rows,
+          hipk::Epilogue::kAdd);
+ }
+ 
+@@ -2192,9 +2736,17 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
+   if (b.kind.mixer == Mixer::kGdp && sc.log)
+     log = RowLog(logs_, gdp_ordinal_[il], sc.log_side);
+   const auto gdp_mega = [&](Session::Gdp& g) {
++    const bool bf16 = b.gdp_proj_bf16.data != nullptr;
++    static const bool bf16_mega = [] {
++      const char* value = std::getenv("GUFO_BF16_GDP_MEGA");
++      return value && value[0] == '1' && value[1] == '\0';
++    }();
++    if (bf16 && !bf16_mega)
++      return false;  // retain verified separate path unless explicitly enabled
+     hipk::GdpMegaArgs a;
+     a.rows = rows;
+     a.proj_w = b.gdp_proj;
++    a.proj_bf16 = b.gdp_proj_bf16;
+     a.x = sc.xa;
+     a.ldx = kLdE;
+     a.proj = log.proj;
+@@ -2235,7 +2787,8 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
+     }
+     // Blocks without routed experts leave side_ and, once the projection is
+     // read, the DRAM idle.
+-    const bool ahead = side_concurrent_ && b.kind.ffn != Ffn::kMoe &&
++    // Q8 side prefetch uses Q8 row pointers, not BF16 data.
++    const bool ahead = !bf16 && side_concurrent_ && b.kind.ffn != Ffn::kMoe &&
+                        side_ != nullptr && rows <= hipk::kColGemvTokens;
+     a.pairs_done = sc.experts_held || ahead ? gdp_pairs_ : nullptr;
+     mega = hipk::GdpLayerMega(st, a);
+@@ -2248,6 +2801,31 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
+   const auto gdp_batch = [&]() {
+     if (gdp_sync_ == nullptr)
+       return false;
++    if (b.gdp_proj_bf16.data != nullptr) {
++      // Keep verification logs and replays, using the existing per-lane
++      // recurrent kernel after a native projection across all lanes.
++      Mm(sc, b.gdp_proj, b.gdp_proj_bf16, sc.xa, kLdE,
++         log.proj, Fused::kGdpRows, rows, hipk::Epilogue::kStore, &b.gdp_proj_packed);
++      for (int l = 0; l < sc.nlanes; ++l) {
++        const Lane& L = sc.lanes[l];
++        const auto t = static_cast<std::size_t>(L.row0);
++        float* proj = log.proj + t * Fused::kGdpRows;
++        if (!hipk::GdpDecodeFused(
++                st, proj, Fused::kGdpRows, L.s->gdp[il].conv, b.gdp_conv,
++                log.conv + t * C::kGdpChannels, C::kGdpChannels, L.rows,
++                0, Fused::kGdpAlpha, Fused::kGdpBeta, b.gdp_a,
++                b.gdp_dt_bias, sc.beta + t * C::kGdpBeta,
++                log.g + t * C::kGdpHeads, L.s->gdp[il].state,
++                sc.o + t * kLdGdp, kLdGdp, proj + Fused::kGdpGate,
++                Fused::kGdpRows, b.gdp_norm, eps, gdp_sync_,
++                ReplayOf(sc.replay[l], gdp_ordinal_[il]),
++                log.delta != nullptr ? log.delta + t * hipk::kGdpLogDelta
++                                     : nullptr,
++                waits_))
++          throw std::logic_error("nemochonk: BF16 GDP batch rows out of range");
++      }
++      return true;
++    }
+     hipk::GdpBatchArgs a;
+     a.rows = rows;
+     a.nlanes = sc.nlanes;
+@@ -2293,7 +2871,15 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
+       cap.dst[k] = cp_conv_ + (k * gdp + ord) * kGdpConvFloats;
+     }
+     bool fused = false;  // GdpDecodeFused ran prep, recurrence and norm
+-    if (xa_f16(b)) {
++    if (b.gdp_proj_bf16.data != nullptr && sc.prefill) {
++      MmRead(sc, b.gdp_proj, b.gdp_proj_bf16, sc.xa, xa_f16(b), kLdE,
++             sc.proj, Fused::kGdpRows, rows, hipk::Epilogue::kStore, &b.gdp_proj_packed);
++      if (sc.captures > 0)
++        hipk::GdpConvCapture(st, sc.proj, Fused::kGdpRows, g.conv,
++                             C::kGdpChannels, cap);
++      hipk::GdpConv(st, sc.proj, Fused::kGdpRows, g.conv, b.gdp_conv,
++                    sc.conv, C::kGdpChannels, rows);
++    } else if (xa_f16(b)) {
+       // The projection with the conv in its epilogue.
+       hipk::GemmQ8GdpConv(st, b.gdp_proj,
+                           reinterpret_cast<const _Float16*>(sc.xa), kLdE,
+@@ -2312,8 +2898,8 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
+     } else if (sc.lanes != nullptr) {
+       // Each lane's conv on its own session's history, as that session's
+       // Decode or Verify of the lane's rows.
+-      Mm(sc, b.gdp_proj, sc.xa, kLdE, sc.proj, Fused::kGdpRows, rows,
+-         hipk::Epilogue::kStore);
++      Mm(sc, b.gdp_proj, b.gdp_proj_bf16, sc.xa, kLdE, sc.proj, Fused::kGdpRows, rows,
++         hipk::Epilogue::kStore, &b.gdp_proj_packed);
+       for (int l = 0; l < sc.nlanes; ++l) {
+         const Lane& L = sc.lanes[l];
+         const auto t = static_cast<std::size_t>(L.row0);
+@@ -2327,8 +2913,8 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
+     } else if (!sc.prefill && sc.captures == 0 && gdp_sync_ != nullptr) {
+       // Decode and verification: the projection, then conv, prep,
+       // recurrence and gated norm in one launch.
+-      Mm(sc, b.gdp_proj, sc.xa, kLdE, log.proj, Fused::kGdpRows, rows,
+-         hipk::Epilogue::kStore);
++      Mm(sc, b.gdp_proj, b.gdp_proj_bf16, sc.xa, kLdE, log.proj, Fused::kGdpRows, rows,
++         hipk::Epilogue::kStore, &b.gdp_proj_packed);
+       if (!hipk::GdpDecodeFused(
+               st, log.proj, Fused::kGdpRows, g.conv, b.gdp_conv, log.conv,
+               C::kGdpChannels, rows, sc.tree_mode, Fused::kGdpAlpha,
+@@ -2339,8 +2925,8 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
+         throw std::logic_error("nemochonk: decode rows out of range");
+       fused = true;
+     } else {
+-      Mm(sc, b.gdp_proj, sc.xa, kLdE, sc.proj, Fused::kGdpRows, rows,
+-         hipk::Epilogue::kStore);
++      Mm(sc, b.gdp_proj, b.gdp_proj_bf16, sc.xa, kLdE, sc.proj, Fused::kGdpRows, rows,
++         hipk::Epilogue::kStore, &b.gdp_proj_packed);
+       if (sc.captures > 0)
+         hipk::GdpConvCapture(st, sc.proj, Fused::kGdpRows, g.conv,
+                              C::kGdpChannels, cap);
+@@ -2387,8 +2973,8 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
+       RunExperts(b, sc, rows, add_later);
+     }
+     if (mega != hipk::GdpMegaRan::kAll)
+-      MmRead(sc, b.gdp_out, o16 != nullptr ? o16 : sc.o, o16 != nullptr, kLdGdp,
+-             sc.upd, kLdU, rows, hipk::Epilogue::kStore);
++      MmRead(sc, b.gdp_out, b.gdp_out_bf16, o16 != nullptr ? o16 : sc.o, o16 != nullptr, kLdGdp,
++             sc.upd, kLdU, rows, hipk::Epilogue::kStore, &b.gdp_out_packed);
+   } else if (sc.lanes != nullptr) {
+     BatchMixer(b, il, sc, rows);
+   } else {
+@@ -2416,11 +3002,12 @@ void Engine::Block(Session& s, Scratch& sc, int il, int rows,
+   }
+   if (b.kind.ffn == Ffn::kDense) {
+     if (f16_reads) {
+-      UpDownF16(st, b.dense_up, b.dense_down, sc.xf, sc.hid, sc.upd, rows);
++      UpDownF16(st, b.dense_up, b.dense_down,
++                b.dense_up_bf16, b.dense_down_bf16, sc.xf, sc.hid, sc.upd, rows);
+     } else {
+-      MmRead(sc, b.dense_up, sc.xf, f16_reads, kLdE, sc.hid, kLdHid, rows,
+-             hipk::Epilogue::kRelu2);
+-      Down(sc, b, b.dense_down, rows);
++      MmRead(sc, b.dense_up, b.dense_up_bf16, sc.xf, f16_reads, kLdE, sc.hid, kLdHid, rows,
++             hipk::Epilogue::kRelu2, &b.dense_up_packed);
++      Down(sc, b, b.dense_down, b.dense_down_bf16, rows);
+       if (!sc.prefill)
+         PrefetchInput(b, rows);
+     }
+@@ -2473,8 +3060,13 @@ void Engine::FinishRows(const DeviceBlock& b, Scratch& sc,
+         sc.final_rows[i].count);
+   };
+   each([&](std::size_t r, int n) {
+-    hipk::GemmQ8(st, b.gdp_out, mixed + r * kLdGdp, kLdGdp, sc.upd + r * kLdU,
+-                 kLdU, n, hipk::Epilogue::kStore);
++    if (b.gdp_out_bf16.data != nullptr)
++      hipk::ProjectBF16(st, b.gdp_out_bf16, mixed + r * kLdGdp, kLdGdp,
++                       sc.upd + r * kLdU, kLdU, n,
++                       hipk::Epilogue::kStore, true, true);
++    else
++      hipk::GemmQ8(st, b.gdp_out, mixed + r * kLdGdp, kLdGdp,
++                   sc.upd + r * kLdU, kLdU, n, hipk::Epilogue::kStore);
+   });
+   each([&](std::size_t r, int n) {
+     float* streams = sc.streams + r * Config::kStreams * Config::kEmbd;
+@@ -2482,7 +3074,8 @@ void Engine::FinishRows(const DeviceBlock& b, Scratch& sc,
+     hipk::HcWriteRead(st, streams, n, b.hc_attn_mix, b.hc_attn_write, upd,
+                       b.hc_ffn_read, b.ffn_norm, sc.xf, nullptr, nullptr,
+                       nullptr, config_.rms_eps, kLdE, kLdU, true);
+-    UpDownF16(st, b.dense_up, b.dense_down, sc.xf, sc.hid, upd, n);
++    UpDownF16(st, b.dense_up, b.dense_down,
++                b.dense_up_bf16, b.dense_down_bf16, sc.xf, sc.hid, upd, n);
+     hipk::HcWrite(st, streams, n, b.hc_ffn_mix, b.hc_ffn_write, upd, kLdU);
+   });
+ }
+@@ -2506,15 +3099,22 @@ void Engine::MtpRows(Session& s, Scratch& sc, const std::int32_t* tokens,
+     throw std::logic_error("nemochonk: MTP rows without their tokens");
+   if (!inputs) {
+     // A single token goes as a launch argument (no copy).
+-    hipk::MtpInput(st, token_embd_.qs, token_embd_.d, token_embd_.k,
+-                   token_embd_.ldq, tokens, rows, sc.xf, h, mtp_enorm_,
+-                   mtp_hnorm_, sc.hid, kLdHid, eps, {{token}});
++    if (token_embd_bf16_.data != nullptr)
++      hipk::MtpInputBF16(st, token_embd_bf16_, tokens, rows, sc.xf, h,
++                         mtp_enorm_, mtp_hnorm_, sc.hid, kLdHid, eps, {{token}});
++    else
++      hipk::MtpInput(st, token_embd_.qs, token_embd_.d, token_embd_.k,
++                     token_embd_.ldq, tokens, rows, sc.xf, h, mtp_enorm_,
++                     mtp_hnorm_, sc.hid, kLdHid, eps, {{token}});
+   } else {
+     if (tokens == nullptr) {
+       sc.CopyTokens(st, &token, 1);
+       tokens = sc.tokens;
+     }
+-    hipk::EmbedQ8(st, token_embd_, tokens, rows, sc.xf, 1);
++    if (token_embd_bf16_.data != nullptr)
++      hipk::EmbedBF16(st, token_embd_bf16_, tokens, rows, sc.xf, 1);
++    else
++      hipk::EmbedQ8(st, token_embd_, tokens, rows, sc.xf, 1);
+     ApplyInputRows(s, sc.xf, 1, in0, rows);
+     hipk::RmsNorm(st, sc.xf, C::kEmbd, mtp_enorm_, sc.hid, kLdHid, C::kEmbd,
+                   rows, eps);
+@@ -2609,7 +3209,10 @@ void Engine::Pass(Session& s, Scratch& sc, const std::int32_t* tokens_host,
+   if (sc.prefill || sc.captures > 0)
+     s.SettleRollback(false);
+   sc.replay[0] = TakeReplay(s);
+-  hipk::EmbedQ8(stream_, token_embd_, sc.tokens, rows, sc.streams);
++  if (token_embd_bf16_.data != nullptr)
++    hipk::EmbedBF16(stream_, token_embd_bf16_, sc.tokens, rows, sc.streams);
++  else
++    hipk::EmbedQ8(stream_, token_embd_, sc.tokens, rows, sc.streams);
+   ApplyInputRows(s, sc.streams, 3, pos0, rows);
+   sc.hc_read_ready = false;
+   sc.routed = false;
+@@ -3080,7 +3683,10 @@ void Engine::LanesPass(std::span<const Lane> lanes,
+   sc.nlanes = static_cast<int>(lanes.size());
+   try {
+     sc.CopyTokens(stream_, tokens.data(), rows);
+-    hipk::EmbedQ8(stream_, token_embd_, sc.tokens, rows, sc.streams);
++    if (token_embd_bf16_.data != nullptr)
++      hipk::EmbedBF16(stream_, token_embd_bf16_, sc.tokens, rows, sc.streams);
++    else
++      hipk::EmbedQ8(stream_, token_embd_, sc.tokens, rows, sc.streams);
+     sc.hc_read_ready = false;
+     sc.routed = false;
+     sc.upd_add = nullptr;
+@@ -3181,9 +3787,13 @@ void Engine::LanesFollow(std::span<const Lane> lanes, std::span<const int> keep,
+     const float eps = config_.rms_eps;
+     const DeviceBlock& b = mtp_block_;
+     hipk::CopyRegions(st, hin);
+-    hipk::MtpInput(st, token_embd_.qs, token_embd_.d, token_embd_.k,
+-                   token_embd_.ldq, nullptr, n, sc.xf, lane_h_, mtp_enorm_,
+-                   mtp_hnorm_, sc.hid, kLdHid, eps, ids);
++    if (token_embd_bf16_.data != nullptr)
++      hipk::MtpInputBF16(st, token_embd_bf16_, nullptr, n, sc.xf, lane_h_,
++                         mtp_enorm_, mtp_hnorm_, sc.hid, kLdHid, eps, ids);
++    else
++      hipk::MtpInput(st, token_embd_.qs, token_embd_.d, token_embd_.k,
++                     token_embd_.ldq, nullptr, n, sc.xf, lane_h_, mtp_enorm_,
++                     mtp_hnorm_, sc.hid, kLdHid, eps, ids);
+     Mm(sc, mtp_eh_proj_, sc.hid, kLdHid, sc.mx, kLdU, n,
+        hipk::Epilogue::kStore);
+     hipk::RmsNorm(st, sc.mx, kLdU, b.attn_norm, sc.xa, kLdE, C::kEmbd, n, eps);
+@@ -3346,8 +3956,9 @@ void Engine::FullLogits(Session& s) {
+   if (!s.logits_screened_)
+     return;
+   // A screened row's head input is the frontier's trunk hidden (h_last).
+-  hipk::GemvQ8(stream_, output_, s.head_input(), Config::kEmbd, s.logits_,
+-               Config::kVocab, 1, hipk::Epilogue::kStore);
++  GemvProjection(stream_, output_, output_bf16_, s.head_input(),
++                 Config::kEmbd, s.logits_, Config::kVocab, 1,
++                 hipk::Epilogue::kStore);
+   s.logits_screened_ = false;
+ }
+ 
+@@ -3514,7 +4125,11 @@ void Engine::MtpDraft(Session& s, std::int32_t token, int step) {
+     s.mtp_rows_ = s.pos_;
+   hipk::SignScoresChunkTop(stream_, sign_head_, hid,
+                            kShortlist / hipk::ChunkCount(C::kVocab), sl_ids_);
+-  hipk::GatherGemvQ8(stream_, output_, sl_ids_, kShortlist, hid, sl_logits_);
++  if (output_bf16_.data != nullptr)
++    hipk::GatherGemvBF16Lanes(stream_, output_bf16_, sl_ids_, kShortlist,
++                              hid, Config::kEmbd, 1, sl_logits_);
++  else
++    hipk::GatherGemvQ8(stream_, output_, sl_ids_, kShortlist, hid, sl_logits_);
+ }
+ 
+ Engine::DraftPick Engine::MtpDraftGreedy(Session& s, std::int32_t token,
+@@ -3628,9 +4243,13 @@ void Engine::MtpDraftBatch(std::span<Session* const> sessions,
+       s.BackMtpRows(mpos, mpos + 1);
+       lanes[static_cast<std::size_t>(r)] = {&s, r, 1, mpos};
+     }
+-    hipk::MtpInput(st, token_embd_.qs, token_embd_.d, token_embd_.k,
+-                   token_embd_.ldq, nullptr, n, sc.xf, lane_h_, mtp_enorm_,
+-                   mtp_hnorm_, sc.hid, kLdHid, eps, ids);
++    if (token_embd_bf16_.data != nullptr)
++      hipk::MtpInputBF16(st, token_embd_bf16_, nullptr, n, sc.xf, lane_h_,
++                         mtp_enorm_, mtp_hnorm_, sc.hid, kLdHid, eps, ids);
++    else
++      hipk::MtpInput(st, token_embd_.qs, token_embd_.d, token_embd_.k,
++                     token_embd_.ldq, nullptr, n, sc.xf, lane_h_, mtp_enorm_,
++                     mtp_hnorm_, sc.hid, kLdHid, eps, ids);
+     Mm(sc, mtp_eh_proj_, sc.hid, kLdHid, sc.mx, kLdU, n,
+        hipk::Epilogue::kStore);
+     hipk::RmsNorm(st, sc.mx, kLdU, b.attn_norm, sc.xa, kLdE, C::kEmbd, n, eps);
+@@ -3663,8 +4282,12 @@ void Engine::MtpDraftBatch(std::span<Session* const> sessions,
+         std::min(n - r, hipk::kSignMaxLanes),
+         kShortlist / hipk::ChunkCount(C::kVocab),
+         sl_ids_ + static_cast<std::size_t>(r) * kShortlist, kShortlist);
+-  hipk::GatherGemvQ8Lanes(st, output_, sl_ids_, kShortlist, hid, C::kEmbd, n,
+-                          sl_logits_);
++  if (output_bf16_.data != nullptr)
++    hipk::GatherGemvBF16Lanes(st, output_bf16_, sl_ids_, kShortlist,
++                              hid, C::kEmbd, n, sl_logits_);
++  else
++    hipk::GatherGemvQ8Lanes(st, output_, sl_ids_, kShortlist, hid, C::kEmbd, n,
++                            sl_logits_);
+ }
+ 
+ void Engine::MtpDraftGreedyBatch(std::span<Session* const> sessions,
+diff --git a/src/models/nemochonk_nano/nemochonk_engine.hpp b/src/models/nemochonk_nano/nemochonk_engine.hpp
+index fda7fef3c6947895debcaccbb9ff27c4edf702d0..3940331d17e6c6f8c9b5cba52f1dd70aa12c31be 100644
+--- a/src/models/nemochonk_nano/nemochonk_engine.hpp
++++ b/src/models/nemochonk_nano/nemochonk_engine.hpp
+@@ -85,6 +85,18 @@ struct DeviceBlock {
+   /// Column copies of the relu2 FFNs' down matrices (decode skips zero
+   /// inputs): down_shexp's in MoE blocks, dense_down's in dense blocks.
+   hipk::ColQ8Matrix down_col{};
++  // Optional bit-preserving BF16 column copy, owned by the weight arena.
++  const std::uint16_t* down_col_bf16{};
++
++  // Native BF16 trunk projections.
++  hipk::DenseMatrix gdp_proj_bf16{}, gdp_out_bf16{};
++  hipk::DenseMatrix mqa_proj_bf16{}, mqa_out_bf16{}, idx_q_b_bf16{};
++  hipk::DenseMatrix dense_up_bf16{}, dense_down_bf16{};
++  hipk::PackedBF16Matrix gdp_proj_packed{}, gdp_out_packed{};
++  hipk::PackedBF16Matrix mqa_proj_packed{}, dense_up_packed{};
++  hipk::DenseMatrix latent_down_bf16{}, latent_up_bf16{};
++  hipk::DenseMatrix up_shexp_bf16{}, down_shexp_bf16{};
++
+ };
+ 
+ /// Offsets inside the fused projections.
+@@ -626,6 +638,16 @@ private:
+   /// y = W x: the prefill GEMM in prompt passes, else the decode GEMV.
+   void Mm(Scratch& sc, const hipk::Q8Matrix& w, const float* x, int ldx,
+           float* y, int ldy, int rows, hipk::Epilogue ep);
++  void Mm(Scratch& sc, const hipk::Q8Matrix& q8,
++          const hipk::DenseMatrix& bf16, const float* x, int ldx,
++          float* y, int ldy, int rows, hipk::Epilogue ep,
++          const hipk::PackedBF16Matrix* packed = nullptr);
++  void MmRead(Scratch& sc, const hipk::Q8Matrix& q8,
++              const hipk::DenseMatrix& bf16, const float* x, bool x_f16,
++              int ldx, float* y, int ldy, int rows, hipk::Epilogue ep,
++              const hipk::PackedBF16Matrix* packed = nullptr);
++  void Down(Scratch& sc, const DeviceBlock& b, const hipk::Q8Matrix& q8,
++            const hipk::DenseMatrix& bf16, int rows, hipStream_t st = nullptr);
+   /// Mm of an HC read that holds F16 values when `x_f16` (prompt passes).
+   /// Logits of `rows` rows of x (kEmbd floats each) into `logits`.
+   void Head(Scratch& sc, const float* x, float* logits, int rows,
+@@ -714,6 +736,8 @@ private:
+   };
+   RoutePrediction predict_;
+   hipk::Q8Matrix token_embd_{}, output_{};
++  hipk::DenseMatrix token_embd_bf16_{}, output_bf16_{};
++  hipk::PackedBF16Matrix output_packed_bf16_{};
+   const float* output_norm_{};
+   const float* hc_head_read_{};
+   void* arena_{nullptr};
+@@ -771,6 +795,8 @@ private:
+   hipk::ScreenMatrix screen_head_{};
+   void* screen_scratch_{nullptr};
+   float* col_scratch_{nullptr};  // ColGemvQ8 partial sums
++  float* col_bf16_main_{};  // separate scratch for each decode stream
++  float* col_bf16_side_{};
+   /// Device buffers of derived weights (screen head, column copies).
+   std::vector<void*> owned_;
+   /// The down projection of a relu2 FFN: decode's column GEMV (zero inputs
+diff --git a/src/models/nemochonk_nano/nemochonk_probe.cpp b/src/models/nemochonk_nano/nemochonk_probe.cpp
+index 28f6b44d7c510692964b0c92b8a28dc7c1a6f592..a0299523ced303ddafdd02692c2b4f6853994cad 100644
+--- a/src/models/nemochonk_nano/nemochonk_probe.cpp
++++ b/src/models/nemochonk_nano/nemochonk_probe.cpp
+@@ -8,7 +8,7 @@ namespace gufo::models::nemochonk {
+ 
+ bool ProbeNemoChonkGguf(const core::GgufReader& reader, std::string* reason) {
+   // Binding is the probe: a file this accepts is a file the loader accepts.
+-  return TrunkWeights::Bind(reader, reason).has_value();
++  return TrunkWeights::Bind(reader, reason, true).has_value();
+ }
+ 
+ bool ProbeNemoChonkGguf(const core::GgufReader& reader) {
+diff --git a/src/models/nemochonk_nano/nemochonk_weights.cpp b/src/models/nemochonk_nano/nemochonk_weights.cpp
+index 3cf7cdba480ed06cbef47221b2a5fb7ae4c8ceeb..117e75ff11d29ef357c655820aeabdcd49de893d 100644
+--- a/src/models/nemochonk_nano/nemochonk_weights.cpp
++++ b/src/models/nemochonk_nano/nemochonk_weights.cpp
+@@ -5,56 +5,15 @@
+ #include <initializer_list>
+ #include <string_view>
+ 
++#include "src/models/nemochonk_nano/nemochonk_weights_binder.hpp"
++
+ namespace gufo::models::nemochonk {
+ 
+ namespace {
+ 
+ using core::GgmlType;
+-
+-class Binder {
+-public:
+-  Binder(const core::GgufReader& r, std::string* reason)
+-      : r_(r), reason_(reason) {}
+-
+-  [[nodiscard]] bool ok() const { return ok_; }
+-
+-  /// Binds `name` with type `type` and logical dims `dims` (GGUF order,
+-  /// innermost first; trailing 1s in the file are ignored).
+-  Tensor Get(const std::string& name, GgmlType type,
+-             std::initializer_list<std::uint64_t> dims, bool optional = false) {
+-    if (!ok_)
+-      return nullptr;
+-    const auto* t = r_.FindTensor(name);
+-    if (t == nullptr) {
+-      if (!optional)
+-        Fail("missing tensor " + name);
+-      return nullptr;
+-    }
+-    if (t->type != type)
+-      return Fail(name + " is " + std::string(core::ToString(t->type)) +
+-                  ", expected " + std::string(core::ToString(type)));
+-    std::vector<std::uint64_t> d(t->dimensions);
+-    while (d.size() > dims.size() && d.back() == 1)
+-      d.pop_back();
+-    if (!std::equal(d.begin(), d.end(), dims.begin(), dims.end()))
+-      return Fail(name + " has an unexpected shape");
+-    if (!t->sized || t->data == nullptr)
+-      return Fail(name + " has no data");
+-    return t;
+-  }
+-
+-private:
+-  Tensor Fail(std::string m) {
+-    if (ok_ && reason_ != nullptr)
+-      *reason_ = "nemochonk: " + std::move(m);
+-    ok_ = false;
+-    return nullptr;
+-  }
+-
+-  const core::GgufReader& r_;
+-  std::string* reason_;
+-  bool ok_{true};
+-};
++using detail::Binder;
++using detail::BinderKind;
+ 
+ constexpr auto kQ8 = GgmlType::kQ8_0;
+ constexpr auto kF32 = GgmlType::kF32;
+@@ -74,13 +33,14 @@ void BindHc(Binder& b, std::uint32_t il, std::string_view stem, HcWeights* hc) {
+ }
+ 
+ void BindMqa(Binder& b, std::uint32_t il, MqaWeights* m) {
+-  m->q = b.Get(N(il, "attn_q.weight"), kQ8, {C::kEmbd, C::kQ});
+-  m->k = b.Get(N(il, "attn_k.weight"), kQ8, {C::kEmbd, C::kHeadDim});
+-  m->v = b.Get(N(il, "attn_v.weight"), kQ8, {C::kEmbd, C::kHeadDim});
+-  m->out = b.Get(N(il, "attn_output.weight"), kQ8, {C::kQ, C::kEmbd});
+-  m->idx_k = b.Get(N(il, "indexer.attn_k.weight"), kQ8, {C::kEmbd, C::kIdxDim});
+-  m->idx_q_b = b.Get(N(il, "indexer.attn_q_b.weight"), kQ8,
+-                     {C::kEmbd, C::kIdxDim * C::kIdxHeads});
++  m->q = b.GetProjection(N(il, "attn_q.weight"), {C::kEmbd, C::kQ});
++  m->k = b.GetProjection(N(il, "attn_k.weight"), {C::kEmbd, C::kHeadDim});
++  m->v = b.GetProjection(N(il, "attn_v.weight"), {C::kEmbd, C::kHeadDim});
++  m->out = b.GetProjection(N(il, "attn_output.weight"), {C::kQ, C::kEmbd});
++  m->idx_k =
++      b.GetProjection(N(il, "indexer.attn_k.weight"), {C::kEmbd, C::kIdxDim});
++  m->idx_q_b = b.GetProjection(N(il, "indexer.attn_q_b.weight"),
++                               {C::kEmbd, C::kIdxDim * C::kIdxHeads});
+   m->idx_k_norm = b.Get(N(il, "indexer.k_norm.weight"), kF32, {C::kIdxDim});
+   m->idx_k_norm_b = b.Get(N(il, "indexer.k_norm.bias"), kF32, {C::kIdxDim});
+   m->idx_q_norm = b.Get(N(il, "indexer.q_norm.weight"), kF32, {C::kEmbd});
+@@ -90,13 +50,17 @@ void BindMqa(Binder& b, std::uint32_t il, MqaWeights* m) {
+ }
+ 
+ void BindGdp(Binder& b, std::uint32_t il, GdpWeights* g) {
+-  g->q = b.Get(N(il, "attn_q.weight"), kQ8, {C::kEmbd, C::kGdpQ});
+-  g->k = b.Get(N(il, "attn_k.weight"), kQ8, {C::kEmbd, C::kGdpK});
+-  g->v = b.Get(N(il, "attn_v.weight"), kQ8, {C::kEmbd, C::kGdpV});
+-  g->gate = b.Get(N(il, "attn_gate.weight"), kQ8, {C::kEmbd, C::kGdpInner});
+-  g->out = b.Get(N(il, "attn_output.weight"), kQ8, {C::kGdpInner, C::kEmbd});
+-  g->alpha = b.Get(N(il, "ssm_alpha.weight"), kQ8, {C::kEmbd, C::kGdpHeads});
+-  g->beta = b.Get(N(il, "ssm_beta.weight"), kQ8, {C::kEmbd, C::kGdpBeta});
++  g->q = b.GetProjection(N(il, "attn_q.weight"), {C::kEmbd, C::kGdpQ});
++  g->k = b.GetProjection(N(il, "attn_k.weight"), {C::kEmbd, C::kGdpK});
++  g->v = b.GetProjection(N(il, "attn_v.weight"), {C::kEmbd, C::kGdpV});
++  g->gate =
++      b.GetProjection(N(il, "attn_gate.weight"), {C::kEmbd, C::kGdpInner});
++  g->out =
++      b.GetProjection(N(il, "attn_output.weight"), {C::kGdpInner, C::kEmbd});
++  g->alpha =
++      b.GetProjection(N(il, "ssm_alpha.weight"), {C::kEmbd, C::kGdpHeads});
++  g->beta =
++      b.GetProjection(N(il, "ssm_beta.weight"), {C::kEmbd, C::kGdpBeta});
+   g->conv =
+       b.Get(N(il, "ssm_conv1d.weight"), kF32, {C::kGdpConv, C::kGdpChannels});
+   g->a = b.Get(N(il, "ssm_a.weight"), kF32, {C::kGdpHeads});
+@@ -109,9 +73,9 @@ void BindMoe(Binder& b, std::uint32_t il, bool /*mtp*/, MoeWeights* m) {
+       b.Get(N(il, "ffn_gate_inp.weight"), kF32, {C::kEmbd, C::kExperts});
+   m->router_bias = b.Get(N(il, "exp_probs_b.bias"), kF32, {C::kExperts});
+   m->latent_down =
+-      b.Get(N(il, "ffn_latent_down.weight"), kQ8, {C::kEmbd, C::kLatent});
++      b.GetProjection(N(il, "ffn_latent_down.weight"), {C::kEmbd, C::kLatent});
+   m->latent_up =
+-      b.Get(N(il, "ffn_latent_up.weight"), kQ8, {C::kLatent, C::kEmbd});
++      b.GetProjection(N(il, "ffn_latent_up.weight"), {C::kLatent, C::kEmbd});
+   m->routed_norm = b.Get(N(il, "ffn_routed_norm.weight"), kF32, {C::kLatent});
+   // The MTP head's routed experts read it too (Engine::MtpRows): required
+   // in the sidecar as in the trunk.
+@@ -120,22 +84,24 @@ void BindMoe(Binder& b, std::uint32_t il, bool /*mtp*/, MoeWeights* m) {
+                      {C::kLatent, C::kExpertFf, C::kExperts});
+   m->down_exps = b.Get(N(il, "ffn_down_exps.weight"), kMx,
+                        {C::kExpertFf, C::kLatent, C::kExperts});
+-  m->up_shexp =
+-      b.Get(N(il, "ffn_up_shexp.weight"), kQ8, {C::kEmbd, C::kExpertFf});
+-  m->down_shexp =
+-      b.Get(N(il, "ffn_down_shexp.weight"), kQ8, {C::kExpertFf, C::kEmbd});
++  m->up_shexp = b.GetProjection(N(il, "ffn_up_shexp.weight"),
++                                {C::kEmbd, C::kExpertFf});
++  m->down_shexp = b.GetProjection(N(il, "ffn_down_shexp.weight"),
++                                  {C::kExpertFf, C::kEmbd});
+ }
+ 
+ }  // namespace
+ 
+ std::optional<TrunkWeights> TrunkWeights::Bind(const core::GgufReader& reader,
+-                                               std::string* reason) {
++                                               std::string* reason,
++                                               bool allow_bf16) {
+   TrunkWeights w;
+   if (!ReadConfig(reader, &w.config, reason))
+     return std::nullopt;
+-  Binder b(reader, reason);
+-  w.token_embd = b.Get("token_embd.weight", kQ8, {C::kEmbd, C::kVocab});
+-  w.output = b.Get("output.weight", kQ8, {C::kEmbd, C::kVocab});
++  Binder b(reader, reason, BinderKind::kTrunk, allow_bf16);
++  w.token_embd =
++      b.GetProjection("token_embd.weight", {C::kEmbd, C::kVocab});
++  w.output = b.GetProjection("output.weight", {C::kEmbd, C::kVocab});
+   w.output_norm = b.Get("output_norm.weight", kF32, {C::kEmbd});
+   w.hc_head_read = b.Get("hc_head_read.weight", kF32, {C::kStreams});
+   w.blocks.resize(w.config.n_layers);
+@@ -153,9 +119,10 @@ std::optional<TrunkWeights> TrunkWeights::Bind(const core::GgufReader& reader,
+     bw.ffn_norm = b.Get(N(il, "ffn_norm.weight"), kF32, {C::kEmbd});
+     BindHc(b, il, "ffn", &bw.hc_ffn);
+     if (bw.kind.ffn == Ffn::kDense) {
+-      bw.dense.up = b.Get(N(il, "ffn_up.weight"), kQ8, {C::kEmbd, C::kDenseFf});
+-      bw.dense.down =
+-          b.Get(N(il, "ffn_down.weight"), kQ8, {C::kDenseFf, C::kEmbd});
++      bw.dense.up = b.GetProjection(N(il, "ffn_up.weight"),
++                                    {C::kEmbd, C::kDenseFf});
++      bw.dense.down = b.GetProjection(N(il, "ffn_down.weight"),
++                                      {C::kDenseFf, C::kEmbd});
+     } else {
+       bw.hc_moe_read = b.Get(N(il, "hc_moe_read.weight"), kF32, {C::kStreams});
+       BindMoe(b, il, false, &bw.moe);
+@@ -163,6 +130,7 @@ std::optional<TrunkWeights> TrunkWeights::Bind(const core::GgufReader& reader,
+   }
+   if (!b.ok())
+     return std::nullopt;
++  w.projection_format = b.projection_format();
+   return w;
+ }
+ 
+@@ -173,9 +141,9 @@ std::optional<MtpWeights> MtpWeights::Bind(const core::GgufReader& reader,
+     return std::nullopt;
+   const std::uint32_t il = trunk.n_layers;
+   MtpWeights w;
+-  Binder b(reader, reason);
+-  w.eh_proj =
+-      b.Get(N(il, "nextn.eh_proj.weight"), kQ8, {2 * C::kEmbd, C::kEmbd});
++  Binder b(reader, reason, BinderKind::kMtp);
++  w.eh_proj = b.GetProjection(N(il, "nextn.eh_proj.weight"),
++                              {2 * C::kEmbd, C::kEmbd});
+   w.enorm = b.Get(N(il, "nextn.enorm.weight"), kF32, {C::kEmbd});
+   w.hnorm = b.Get(N(il, "nextn.hnorm.weight"), kF32, {C::kEmbd});
+   w.shared_head_norm =
+diff --git a/src/models/nemochonk_nano/nemochonk_weights.hpp b/src/models/nemochonk_nano/nemochonk_weights.hpp
+index 8ae8df2c4963a7ea0865ec46c590c931eb15901b..07467c4945bfe993e972867ef15aa26de2518483 100644
+--- a/src/models/nemochonk_nano/nemochonk_weights.hpp
++++ b/src/models/nemochonk_nano/nemochonk_weights.hpp
+@@ -19,16 +19,18 @@ namespace gufo::models::nemochonk {
+ 
+ using Tensor = const core::GgufTensorInfo*;
+ 
++enum class ProjectionFormat : std::uint8_t { kQ8_0, kBF16 };
++
+ struct GdpWeights {
+-  Tensor q, k, v, gate, out;  // Q8_0
+-  Tensor alpha, beta;         // Q8_0
++  Tensor q, k, v, gate, out;  // Q8_0 or BF16 (trunk), Q8_0 (MTP)
++  Tensor alpha, beta;         // Q8_0 or BF16 (trunk), Q8_0 (MTP)
+   Tensor conv;                // F32 [4, 16896]
+   Tensor a, dt_bias, norm;    // F32
+ };
+ 
+ struct MqaWeights {
+-  Tensor q, k, v, out;              // Q8_0
+-  Tensor idx_k, idx_q_b;            // Q8_0
++  Tensor q, k, v, out;              // Q8_0 or BF16 (trunk), Q8_0 (MTP)
++  Tensor idx_k, idx_q_b;            // Q8_0 or BF16 (trunk), Q8_0 (MTP)
+   Tensor idx_k_norm, idx_k_norm_b;  // F32 [128]
+   Tensor idx_q_norm, idx_q_norm_b;  // F32 [3072]
+   Tensor idx_proj;                  // F32 [3072, 4]
+@@ -37,15 +39,15 @@ struct MqaWeights {
+ struct MoeWeights {
+   Tensor router;                  // F32 [3072, 512]
+   Tensor router_bias;             // F32 [512]
+-  Tensor latent_down, latent_up;  // Q8_0
++  Tensor latent_down, latent_up;  // Q8_0 or BF16 (trunk), Q8_0 (MTP)
+   Tensor routed_norm;             // F32 [768]
+   Tensor pre_exp_norm;            // F32 [3072]
+   Tensor up_exps, down_exps;      // MXFP4
+-  Tensor up_shexp, down_shexp;    // Q8_0
++  Tensor up_shexp, down_shexp;    // Q8_0 or BF16 (trunk), Q8_0 (MTP)
+ };
+ 
+ struct DenseWeights {
+-  Tensor up, down;  // Q8_0
++  Tensor up, down;  // Native Q8_0 or BF16 (trunk; BF16 is opt-in)
+ };
+ 
+ struct HcWeights {
+@@ -69,11 +71,15 @@ struct TrunkWeights {
+   Config config;
+   Tensor token_embd{}, output{}, output_norm{}, hc_head_read{};
+   std::vector<BlockWeights> blocks;
++  ProjectionFormat projection_format{ProjectionFormat::kQ8_0};
+ 
+   /// Binds every trunk tensor. Nullopt and *reason on any missing tensor,
+-  /// shape or type the engine does not implement.
++  /// shape or type the engine does not implement. Native BF16 projections
++  /// require explicit opt-in; providers must keep BF16 disabled until all
++  /// execution paths are safe. No weight requantization is performed.
+   [[nodiscard]] static std::optional<TrunkWeights> Bind(
+-      const core::GgufReader& reader, std::string* reason);
++      const core::GgufReader& reader, std::string* reason,
++      bool allow_bf16 = false);
+ };
+ 
+ struct MtpWeights {
+diff --git a/src/models/nemochonk_nano/nemochonk_weights_binder.hpp b/src/models/nemochonk_nano/nemochonk_weights_binder.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..056cdfa2bbaa524a8d83fd58bfe964f33273765e
+--- /dev/null
++++ b/src/models/nemochonk_nano/nemochonk_weights_binder.hpp
+@@ -0,0 +1,109 @@
++#pragma once
++
++// Internal tensor binder shared by the model binding and its probe tests.
++
++#include <gufo/ext/gguf_reader.hpp>
++
++#include <algorithm>
++#include <cstdint>
++#include <initializer_list>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "src/models/nemochonk_nano/nemochonk_weights.hpp"
++
++namespace gufo::models::nemochonk::detail {
++
++using core::GgmlType;
++
++enum class BinderKind { kTrunk, kMtp };
++
++class Binder {
++public:
++  Binder(const core::GgufReader& r, std::string* reason, BinderKind kind,
++         bool allow_bf16 = false)
++      : r_(r), reason_(reason), kind_(kind), allow_bf16_(allow_bf16) {}
++
++  [[nodiscard]] bool ok() const { return ok_; }
++
++  [[nodiscard]] ProjectionFormat projection_format() const {
++    return projection_format_.value_or(ProjectionFormat::kQ8_0);
++  }
++
++  /// Binds `name` with type `type` and logical dims `dims` (GGUF order,
++  /// innermost first; trailing 1s in the file are ignored).
++  Tensor Get(const std::string& name, GgmlType type,
++             std::initializer_list<std::uint64_t> dims, bool optional = false) {
++    if (!ok_)
++      return nullptr;
++    const auto* t = r_.FindTensor(name);
++    if (t == nullptr) {
++      if (!optional)
++        Fail("missing tensor " + name);
++      return nullptr;
++    }
++    if (t->type != type)
++      return Fail(name + " is " + std::string(core::ToString(t->type)) +
++                  ", expected " + std::string(core::ToString(type)));
++    std::vector<std::uint64_t> d(t->dimensions);
++    while (d.size() > dims.size() && d.back() == 1)
++      d.pop_back();
++    if (d.size() != dims.size() ||
++        !std::equal(d.begin(), d.end(), dims.begin()))
++      return Fail(name + " has an unexpected shape");
++    if (!t->sized || t->data == nullptr)
++      return Fail(name + " has no data");
++    return t;
++  }
++
++  /// Binds a projection, detecting the trunk format from its GGUF type.
++  /// The MTP sidecar accepts only Q8_0.
++  Tensor GetProjection(const std::string& name,
++                       std::initializer_list<std::uint64_t> dims) {
++    if (!ok_)
++      return nullptr;
++    if (kind_ == BinderKind::kMtp)
++      return Get(name, GgmlType::kQ8_0, dims);
++
++    const auto* t = r_.FindTensor(name);
++    if (t == nullptr)
++      return Fail("missing tensor " + name);
++
++    ProjectionFormat actual;
++    if (t->type == GgmlType::kQ8_0)
++      actual = ProjectionFormat::kQ8_0;
++    else if (t->type == GgmlType::kBF16)
++      actual = ProjectionFormat::kBF16;
++    else
++      return Fail(name + " has an unsupported projection type");
++
++    Tensor validated = Get(name, t->type, dims);
++    if (validated == nullptr)
++      return nullptr;
++    if (actual == ProjectionFormat::kBF16 && !allow_bf16_)
++      return Fail("BF16 projection format is not enabled");
++    if (projection_format_ && *projection_format_ != actual)
++      return Fail("mixed projection formats");
++    projection_format_ = actual;
++    return validated;
++  }
++
++private:
++  Tensor Fail(std::string m) {
++    if (ok_ && reason_ != nullptr)
++      *reason_ = "nemochonk: " + std::move(m);
++    ok_ = false;
++    return nullptr;
++  }
++
++  const core::GgufReader& r_;
++  std::string* reason_;
++  BinderKind kind_;
++  bool allow_bf16_;
++  std::optional<ProjectionFormat> projection_format_;
++  bool ok_{true};
++};
++
++}  // namespace gufo::models::nemochonk::detail
+diff --git a/src/models/nemochonk_nano/tests/bench/nemochonk_gemv_bench.cpp b/src/models/nemochonk_nano/tests/bench/nemochonk_gemv_bench.cpp
+index 3f977a35f7b2e7d5228c3c852f469ea4bf43c0fc..b43625e470a3583c42e58599b118d493af2f790a 100644
+--- a/src/models/nemochonk_nano/tests/bench/nemochonk_gemv_bench.cpp
++++ b/src/models/nemochonk_nano/tests/bench/nemochonk_gemv_bench.cpp
+@@ -7,10 +7,17 @@
+ #include <algorithm>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstdint>
++#include <random>
++#include <cmath>
+ #include <string>
++#include <fstream>
++#include <cstring>
++#include <limits>
+ #include <vector>
+ 
+ #include "src/models/nemochonk_nano/hip/nemochonk_kernels.hpp"
++#include "src/models/nemochonk_nano/hip/nemochonk_sparse_gemv.hpp"
+ 
+ namespace hipk = gufo::models::nemochonk::hipk;
+ 
+@@ -28,19 +35,298 @@ void Check(hipError_t e) {
+   }
+ }
+ 
++// Compare bit-preserving column layout against native row GEMV. Use
++// independent zeros per token: only a column zero across the entire batch
++// may be skipped. No inference dispatch is changed by this experiment.
++int SparseBF16() {
++  std::mt19937 rng(314159);
++  hipEvent_t a, b;
++  Check(hipEventCreate(&a));
++  Check(hipEventCreate(&b));
++  for (const Shape sh : {Shape{"dense_down", 3072, 12288},
++                         Shape{"down_shexp", 3072, 4096}}) {
++    const std::size_t count = static_cast<std::size_t>(sh.n) * sh.k;
++    const std::size_t bytes = count * sizeof(std::uint16_t);
++    const int copies = static_cast<int>(((std::size_t{256} << 20) + bytes - 1) / bytes);
++    std::vector<hipk::DenseMatrix> weights;
++    std::vector<std::uint16_t*> cols;
++    std::vector<std::uint16_t> host(count);
++    for (auto& v : host)
++      v = static_cast<std::uint16_t>(0x3c00u + (rng() % 768u) +
++                                     ((rng() & 1u) << 15));
++    for (int i = 0; i < copies; ++i) {
++      std::uint16_t *row = nullptr, *col = nullptr;
++      Check(hipMalloc(&row, bytes));
++      Check(hipMalloc(&col, bytes));
++      Check(hipMemcpy(row, host.data(), bytes, hipMemcpyHostToDevice));
++      weights.push_back({row, true, sh.n, sh.k});
++      cols.push_back(col);
++      hipk::BuildColBF16(nullptr, weights.back(), col);
++      Check(hipGetLastError());
++    }
++    Check(hipDeviceSynchronize());
++    float *x = nullptr, *y = nullptr, *scratch = nullptr;
++    Check(hipMalloc(&x, 4 * sh.k * sizeof(float)));
++    Check(hipMalloc(&y, 4 * sh.n * sizeof(float)));
++    Check(hipMalloc(&scratch, hipk::ColGemvScratchBytes(sh.n)));
++    for (int rows = 1; rows <= 4; ++rows) {
++      for (int zero_pct : {0, 50, 75, 90, 100}) {
++        std::vector<float> hx(rows * sh.k);
++        std::vector<float> ref(rows * sh.n), got(rows * sh.n);
++        for (auto& v : hx)
++          v = rng() % 100 < static_cast<unsigned>(zero_pct)
++                  ? 0.0f : static_cast<float>(1 + rng() % 1024) / 1024.0f;
++        int skipped = 0;
++        for (int k = 0; k < sh.k; ++k) {
++          bool zero = true;
++          for (int t = 0; t < rows; ++t)
++            zero &= hx[t * sh.k + k] == 0.0f;
++          skipped += zero;
++        }
++        Check(hipMemcpy(x, hx.data(), hx.size()*sizeof(float), hipMemcpyHostToDevice));
++        auto run = [&](bool col, int i) {
++          if (col)
++            hipk::ColGemvBF16(nullptr, cols[i % copies], sh.n, sh.k, x,
++                              sh.k, y, sh.n, rows, scratch);
++          else
++            hipk::GemvDense(nullptr, weights[i % copies], x, sh.k, y, sh.n, rows);
++        };
++        run(false, 0);
++        Check(hipGetLastError());
++        Check(hipMemcpy(ref.data(), y, ref.size()*sizeof(float), hipMemcpyDeviceToHost));
++        run(true, 0);
++        Check(hipGetLastError());
++        Check(hipMemcpy(got.data(), y, got.size()*sizeof(float), hipMemcpyDeviceToHost));
++        for (std::size_t i = 0; i < ref.size(); ++i) {
++          if (!std::isfinite(ref[i]) || !std::isfinite(got[i]) || ref[i] != got[i]) {
++            std::fprintf(stderr, "FAIL %s rows=%d zero=%d index=%zu ref=%.9g got=%.9g\n",
++                         sh.name, rows, zero_pct, i, ref[i], got[i]);
++            return 1;
++          }
++        }
++        const int iters = std::max(20, copies * 4);
++        double us[2] = {};
++        for (int col = 0; col < 2; ++col) {
++          for (int i = 0; i < copies; ++i) run(col != 0, i);
++          Check(hipGetLastError());
++          Check(hipEventRecord(a, nullptr));
++          for (int i = 0; i < iters; ++i) run(col != 0, i);
++          Check(hipGetLastError());
++          Check(hipEventRecord(b, nullptr));
++          Check(hipEventSynchronize(b));
++          float ms = 0;
++          Check(hipEventElapsedTime(&ms, a, b));
++          us[col] = 1000.0 * ms / iters;
++        }
++        std::printf("BF16_SPARSE %s rows=%d zero_target=%d skipped_cols=%.2f%% row_us=%.1f col_us=%.1f speedup=%.3fx exact=PASS\n",
++                    sh.name, rows, zero_pct, 100.0*skipped/sh.k, us[0], us[1], us[0]/us[1]);
++        std::fflush(stdout);
++      }
++    }
++    for (const auto& m : weights) Check(hipFree(const_cast<void*>(m.data)));
++    for (auto* col : cols) Check(hipFree(col));
++    Check(hipFree(x)); Check(hipFree(y)); Check(hipFree(scratch));
++  }
++  Check(hipEventDestroy(a)); Check(hipEventDestroy(b));
++  return 0;
++}
++
++// Rotate independent real layer matrices. Fused projections use the exact
++// component order in LoadBlock. No runtime engine or kernel changes here.
++struct PackedSegment {
++  std::string path;
++  std::uint64_t offset;
++  int n;
++};
++
++int PackedMatrices(const std::string& label, int n, int k,
++                   const std::vector<PackedSegment>& segments) {
++  constexpr int tile = 256;
++  if (n <= 0 || n > 262144 || k <= 0 || k > 12288 || k % tile != 0 ||
++      segments.empty()) return 1;
++  const std::size_t matrix_count = static_cast<std::size_t>(n) * k;
++  std::size_t total_rows = 0;
++  for (const auto& part : segments) {
++    if (part.n <= 0 || part.n > n ||
++        total_rows % n + static_cast<std::size_t>(part.n) > static_cast<std::size_t>(n))
++      return 1;
++    total_rows += part.n;
++  }
++  if (total_rows % n != 0) return 1;
++  const std::size_t matrices = total_rows / n;
++  const std::size_t count = total_rows * k;
++  const std::size_t bytes = count * sizeof(std::uint16_t);
++  // Bounded independent benchmark allocation (also permits original head).
++  if (matrices > 40 || bytes > (std::size_t{2} << 30)) return 1;
++  std::vector<std::uint16_t> host(count);
++  std::size_t cursor = 0;
++  for (const auto& part : segments) {
++    std::ifstream in(part.path, std::ios::binary);
++    if (!in || part.offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
++      return 1;
++    in.seekg(static_cast<std::streamoff>(part.offset));
++    const std::size_t words = static_cast<std::size_t>(part.n) * k;
++    if (!in.read(reinterpret_cast<char*>(host.data() + cursor), words * sizeof(std::uint16_t))) {
++      std::fprintf(stderr, "FAIL: cannot read complete BF16 component\n");
++      return 1;
++    }
++    cursor += words;
++  }
++  std::vector<std::uint32_t> mantissa(count / 4), exponent(count / 8);
++  std::vector<std::uint8_t> base(count / tile, 255);
++  std::size_t packed = 0;
++  for (std::size_t start = 0; start < count; start += tile) {
++    unsigned lo = 255, hi = 0;
++    bool finite = true;
++    for (std::size_t j = start; j < start + tile; ++j) {
++      const unsigned e = (host[j] >> 7) & 255u;
++      if (e == 255u) finite = false;
++      if (e != 0) { lo = std::min(lo, e); hi = std::max(hi, e); }
++    }
++    if (!finite) {
++      std::fprintf(stderr, "FAIL: nonfinite BF16 weight in matrix\n");
++      return 1;
++    }
++    if (hi == 0) lo = 1;
++    else if (hi - lo > 14u) continue;  // raw stripe
++    base[start / tile] = static_cast<std::uint8_t>(lo);
++    ++packed;
++    for (std::size_t j = start; j < start + tile; ++j) {
++      const unsigned u = host[j];
++      const unsigned e = (u >> 7) & 255u;
++      const unsigned m = ((u >> 8) & 128u) | (u & 127u);
++      const unsigned code = e == 0 ? 15u : e - lo;
++      mantissa[j / 4] |= m << (8 * (j % 4));
++      exponent[j / 8] |= code << (4 * (j % 8));
++    }
++  }
++  // Check every single BF16 bit pattern against the original tensor.
++  for (std::size_t j = 0; j < count; ++j) {
++    const unsigned b = base[j / tile];
++    if (b == 255u) continue;
++    const unsigned m = (mantissa[j / 4] >> (8 * (j % 4))) & 255u;
++    const unsigned code = (exponent[j / 8] >> (4 * (j % 8))) & 15u;
++    const unsigned e = code == 15u ? 0u : b + code;
++    const unsigned got = ((m & 128u) << 8) | (e << 7) | (m & 127u);
++    if (got != host[j]) {
++      std::fprintf(stderr, "FAIL: BF16 round trip at %zu\n", j);
++      return 1;
++    }
++  }
++  const std::size_t payload = packed * (tile + tile / 2) +
++      (base.size() - packed) * (tile * 2) + base.size();
++  std::printf("BF16_PACKED_MATRIX group=%s n=%d k=%d matrices=%zu weights=%zu stripes=%zu packed=%zu packed_pct=%.2f raw_bytes=%zu ideal_read_bytes=%zu ideal_reduction=%.2f%% roundtrip=PASS\n",
++      label.c_str(), n, k, matrices, count, base.size(), packed, 100.0 * packed / base.size(), bytes, payload,
++      100.0 * (1.0 - static_cast<double>(payload) / bytes));
++  std::fflush(stdout);
++  std::uint16_t* raw = nullptr;
++  std::uint32_t *dm = nullptr, *de = nullptr;
++  std::uint8_t* db = nullptr;
++  float *x = nullptr, *y = nullptr;
++  Check(hipMalloc(&raw, bytes));
++  Check(hipMalloc(&dm, mantissa.size() * sizeof(std::uint32_t)));
++  Check(hipMalloc(&de, exponent.size() * sizeof(std::uint32_t)));
++  Check(hipMalloc(&db, base.size()));
++  Check(hipMemcpy(raw, host.data(), bytes, hipMemcpyHostToDevice));
++  Check(hipMemcpy(dm, mantissa.data(), mantissa.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice));
++  Check(hipMemcpy(de, exponent.data(), exponent.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice));
++  Check(hipMemcpy(db, base.data(), base.size(), hipMemcpyHostToDevice));
++  std::vector<std::uint16_t>().swap(host);
++  std::vector<std::uint32_t>().swap(mantissa);
++  std::vector<std::uint32_t>().swap(exponent);
++  std::vector<std::uint8_t>().swap(base);
++  std::vector<hipk::PackedBF16Matrix> views;
++  for (std::size_t i = 0; i < matrices; ++i) {
++    const std::size_t start = i * matrix_count;
++    views.push_back({{raw + start, true, n, k}, dm + start / 4,
++                     de + start / 8, db + start / tile});
++  }
++  Check(hipMalloc(&x, 7 * k * sizeof(float)));
++  Check(hipMalloc(&y, 7 * n * sizeof(float)));
++  hipEvent_t a, b;
++  Check(hipEventCreate(&a)); Check(hipEventCreate(&b));
++  std::mt19937 rng(314159);
++  for (int rows = 1; rows <= 7; ++rows) {
++    std::vector<float> hx(rows * k), ref(rows * n), got(rows * n);
++    for (auto& v : hx) v = (static_cast<int>(rng() % 8193) - 4096) / 1024.0f;
++    Check(hipMemcpy(x, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice));
++    const auto run = [&](bool c, std::size_t i) {
++      const auto& compact = views[i % matrices];
++      if (c) hipk::GemvPackedBF16(nullptr, compact, x, k, y, n, rows);
++      else hipk::GemvDense(nullptr, compact.raw, x, k, y, n, rows);
++      Check(hipGetLastError());
++    };
++    for (std::size_t i = 0; i < matrices; ++i) {
++      run(false, i);
++      Check(hipMemcpy(ref.data(), y, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
++      run(true, i);
++      Check(hipMemcpy(got.data(), y, got.size() * sizeof(float), hipMemcpyDeviceToHost));
++      for (std::size_t j = 0; j < ref.size(); ++j) {
++        if (!std::isfinite(ref[j]) || !std::isfinite(got[j]) ||
++            std::memcmp(&ref[j], &got[j], sizeof(float)) != 0) {
++          std::fprintf(stderr, "FAIL: group=%s matrix=%zu rows=%d index=%zu ref=%.9g packed=%.9g\n",
++                       label.c_str(), i, rows, j, ref[j], got[j]);
++          return 1;
++        }
++      }
++    }
++    const std::size_t iterations = ((24 + matrices - 1) / matrices) * matrices;
++    double us[2][3] = {};
++    for (int trial = 0; trial < 3; ++trial) {
++      for (int j = 0; j < 2; ++j) {
++        const int c = (trial + j) % 2;
++        for (std::size_t warm = 0; warm < std::max(std::size_t{3}, matrices); ++warm)
++          run(c != 0, warm);
++        Check(hipEventRecord(a, nullptr));
++        for (std::size_t i = 0; i < iterations; ++i) run(c != 0, i);
++        Check(hipEventRecord(b, nullptr)); Check(hipEventSynchronize(b));
++        float ms = 0;
++        Check(hipEventElapsedTime(&ms, a, b));
++        us[c][trial] = 1000.0 * ms / iterations;
++      }
++    }
++    std::sort(us[0], us[0] + 3); std::sort(us[1], us[1] + 3);
++    std::printf("BF16_PACKED_MATRIX group=%s matrices=%zu rows=%d raw_us=%.1f packed_us=%.1f speedup=%.3fx outputs_bitwise=PASS\n",
++        label.c_str(), matrices, rows, us[0][1], us[1][1], us[0][1] / us[1][1]);
++    std::fflush(stdout);
++  }
++  Check(hipEventDestroy(a)); Check(hipEventDestroy(b));
++  Check(hipFree(x)); Check(hipFree(y)); Check(hipFree(db));
++  Check(hipFree(de)); Check(hipFree(dm)); Check(hipFree(raw));
++  return 0;
++}
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
++  if (argc == 4 && std::string(argv[1]) == "--bf16-packed-head")
++    return PackedMatrices("head", 262144, 3072, {{argv[2], std::stoull(argv[3]), 262144}});
++  if (argc >= 8 && std::string(argv[1]) == "--bf16-packed-matrices" && (argc - 5) % 3 == 0) {
++    std::vector<PackedSegment> parts;
++    for (int i = 5; i < argc; i += 3)
++      parts.push_back({argv[i], std::stoull(argv[i + 1]), std::stoi(argv[i + 2])});
++    return PackedMatrices(argv[2], std::stoi(argv[3]), std::stoi(argv[4]), parts);
++  }
++  if (argc == 2 && std::string(argv[1]) == "--bf16-sparse")
++    return SparseBF16();
+   std::vector<int> rows_list;
++  bool bf16 = false;
+   int pad = -1;  // -1: the engine's Q8RowStride
+   for (int i = 1; i < argc; ++i) {
+-    if (std::string(argv[i]) == "--pad" && i + 1 < argc)
++    if (std::string(argv[i]) == "--bf16")
++      bf16 = true;
++    else if (std::string(argv[i]) == "--pad" && i + 1 < argc)
+       pad = std::atoi(argv[++i]);
+     else
+       rows_list.push_back(std::atoi(argv[i]));
+   }
+   if (rows_list.empty())
+     rows_list = {1, 3};
++  if (std::any_of(rows_list.begin(), rows_list.end(),
++                  [](int r) { return r < 1 || r > 16; })) {
++    std::fprintf(stderr, "rows must be in [1,16]\n");
++    return 1;
++  }
+   const Shape shapes[] = {
+       {"gdp_proj", 18528, 3072},  {"gdp_out", 3072, 1536},
+       {"mqa_proj", 4736, 3072},   {"mqa_out", 3072, 4096},
+@@ -53,11 +339,54 @@ int main(int argc, char** argv) {
+   float *x = nullptr, *y = nullptr;
+   Check(hipMalloc(&x, 16 * 12288 * sizeof(float)));
+   Check(hipMalloc(&y, 16 * 262144 * sizeof(float)));
+-  Check(hipMemset(x, 0, 16 * 12288 * sizeof(float)));
++  Check(hipMemset(x, bf16 ? 0x3c : 0, 16 * 12288 * sizeof(float)));
+   hipEvent_t a, b;
+   Check(hipEventCreate(&a));
+   Check(hipEventCreate(&b));
+   for (const Shape& sh : shapes) {
++    if (bf16) {
++      const std::size_t bytes = static_cast<std::size_t>(sh.n) * sh.k * 2;
++      // Rotate over at least 256 MiB where practical; avoid measuring only MALL.
++      const int copies = static_cast<int>(std::max<std::size_t>(
++          1, ((std::size_t{256} << 20) + bytes - 1) / bytes));
++      std::vector<hipk::DenseMatrix> m;
++      for (int i = 0; i < copies; ++i) {
++        std::uint16_t* data = nullptr;
++        Check(hipMalloc(&data, bytes));
++        Check(hipMemset(data, 0x3c, bytes));
++        m.push_back({data, true, sh.n, sh.k});
++      }
++      for (int rows : rows_list) {
++        const int iters = std::max(copies * 4, 20);
++        for (bool wmma : {false, true}) {
++          const auto run = [&](int i) {
++            if (wmma)
++              hipk::GemmBf16Split(nullptr, m[i % copies], x, sh.k,
++                                  y, sh.n, rows);
++            else
++              hipk::GemvDense(nullptr, m[i % copies], x, sh.k,
++                              y, sh.n, rows);
++          };
++          for (int i = 0; i < copies; ++i) run(i);
++          Check(hipGetLastError());
++          Check(hipEventRecord(a, nullptr));
++          for (int i = 0; i < iters; ++i) run(i);
++          Check(hipGetLastError());
++          Check(hipEventRecord(b, nullptr));
++          Check(hipEventSynchronize(b));
++          float ms = 0;
++          Check(hipEventElapsedTime(&ms, a, b));
++          const double us = 1e3 * ms / iters;
++          std::printf("BF16 %-12s n=%6d k=%5d rows=%2d %-5s %9.1f us %6.1f effective_GB/s\n",
++                      sh.name, sh.n, sh.k, rows, wmma ? "WMMA" : "GEMV",
++                      us, bytes / us / 1e3);
++          std::fflush(stdout);
++        }
++      }
++      for (const auto& w : m)
++        Check(hipFree(const_cast<void*>(w.data)));
++      continue;
++    }
+     const int ldq = pad < 0 ? hipk::Q8RowStride(sh.k) : sh.k + pad;
+     const std::size_t qbytes = static_cast<std::size_t>(sh.n) * ldq;
+     const std::size_t bytes =
+@@ -97,5 +426,9 @@ int main(int argc, char** argv) {
+       (void)hipFree(const_cast<__half*>(w.d));
+     }
+   }
++  Check(hipEventDestroy(a));
++  Check(hipEventDestroy(b));
++  Check(hipFree(x));
++  Check(hipFree(y));
+   return 0;
+ }
+diff --git a/src/models/nemochonk_nano/tests/nemochonk_gguf_builder.hpp b/src/models/nemochonk_nano/tests/nemochonk_gguf_builder.hpp
+index f415012f72777223f2058502415b348d3e51ca75..3245fb1aa6ab8cf6181b3204a1a521e30632157b 100644
+--- a/src/models/nemochonk_nano/tests/nemochonk_gguf_builder.hpp
++++ b/src/models/nemochonk_nano/tests/nemochonk_gguf_builder.hpp
+@@ -4,6 +4,7 @@
+ 
+ #include <cstdint>
+ #include <cstring>
++#include <optional>
+ #include <string>
+ #include <variant>
+ #include <vector>
+@@ -27,6 +28,9 @@ struct TensorSpec {
+   std::vector<std::uint64_t> dims;
+   std::uint32_t type = 0;   // ggml type id
+   std::uint64_t bytes = 0;  // payload size reserved in the data section
++  /// Optional explicit payload size for malformed/truncated fixtures. The
++  /// descriptor still uses `bytes` for the next tensor's offset.
++  std::optional<std::uint64_t> payload_bytes;
+ };
+ 
+ class Writer {
+@@ -109,7 +113,34 @@ inline std::vector<char> BuildGguf(const std::vector<Kv>& kvs,
+     offset += (t.bytes + 31) / 32 * 32;
+   }
+   w.Pad(32);
+-  w.bytes().resize(w.bytes().size() + offset, 0);
++  const std::size_t data_start = w.bytes().size();
++  for (const auto& t : tensors) {
++    const std::uint64_t payload =
++        t.payload_bytes.value_or(t.bytes);
++    const std::size_t available =
++        payload > w.bytes().size() - data_start
++            ? 0
++            : static_cast<std::size_t>(payload);
++    w.bytes().resize(data_start + available, 0);
++    // Keep subsequent descriptors' offsets independent of the actual payload.
++    // A truncated final tensor is sufficient for malformed-data tests.
++    if (&t != &tensors.back())
++      break;
++  }
++  if (tensors.empty() || w.bytes().size() < data_start + offset) {
++    // Normal fixtures reserve the complete data section. For an explicitly
++    // truncated final tensor, retain only the requested payload instead.
++    if (!tensors.empty() && tensors.back().payload_bytes.has_value() &&
++        tensors.back().payload_bytes.value_or(0) < offset) {
++      const std::uint64_t last_offset = offset - tensors.back().bytes;
++      const std::uint64_t last_payload = tensors.back().payload_bytes.value();
++      w.bytes().resize(data_start + last_offset +
++                           (last_payload + 31) / 32 * 32,
++                       0);
++    } else {
++      w.bytes().resize(data_start + offset, 0);
++    }
++  }
+   return std::move(w.bytes());
+ }
+ 
+diff --git a/src/models/nemochonk_nano/tests/nemochonk_probe_test.cpp b/src/models/nemochonk_nano/tests/nemochonk_probe_test.cpp
+index 7b8b948b7c47cd861f1e0397d9f7ef3e874e599d..61372c0adf21fe19376a8613c77cfb1bd1bf57be 100644
+--- a/src/models/nemochonk_nano/tests/nemochonk_probe_test.cpp
++++ b/src/models/nemochonk_nano/tests/nemochonk_probe_test.cpp
+@@ -14,6 +14,7 @@
+ #include "src/models/nemochonk_nano/nemochonk_config.hpp"
+ #include "src/models/nemochonk_nano/nemochonk_pass_plan.hpp"
+ #include "src/models/nemochonk_nano/nemochonk_weights.hpp"
++#include "src/models/nemochonk_nano/nemochonk_weights_binder.hpp"
+ #include "src/models/nemochonk_nano/tests/nemochonk_gguf_builder.hpp"
+ 
+ namespace {
+diff --git a/src/models/nemochonk_nano/tests/nemochonk_stream_kernels_test.cpp b/src/models/nemochonk_nano/tests/nemochonk_stream_kernels_test.cpp
+index 11995d32a4d6e24d7097ba658a85ffd5212d9ba1..7b159dc2c5fd9a8bd250afaa8f159cb30887a733 100644
+--- a/src/models/nemochonk_nano/tests/nemochonk_stream_kernels_test.cpp
++++ b/src/models/nemochonk_nano/tests/nemochonk_stream_kernels_test.cpp
+@@ -20,6 +20,8 @@
+ #include <vector>
+ 
+ #include "src/models/nemochonk_nano/hip/nemochonk_kernels.hpp"
++#include "src/models/nemochonk_nano/hip/nemochonk_draft_head.hpp"
++#include "src/models/nemochonk_nano/hip/nemochonk_mega_misc.hpp"
+ #include "src/models/nemochonk_nano/hip/nemochonk_prefetch.hpp"
+ #include "src/models/nemochonk_nano/hip/nemochonk_prefill.hpp"
+ 
+@@ -268,6 +270,331 @@ void Prefill(const Experts& up, const Experts& down, int rows) {
+     (void)hipFree(p);
+ }
+ 
++// Nonuniform exact-dyadic data: exercises both BF16 activation parts,
++// partial N and token tiles, output padding, all epilogues and both output
++// formats. Compare against an independent CPU dot product.
++bool Bf16MixedPrefill() {
++  constexpr int k = 256, n = 520, ldx = k + 8, ldy = n + 8;
++  constexpr float sentinel = 0.5f;
++  std::vector<std::uint16_t> w(n * k);
++  std::vector<float> wf(n * k);
++  for (int r = 0; r < n; ++r)
++    for (int c = 0; c < k; ++c) {
++      const float v = ((r * 7 + c * 3) % 31 - 15) / 64.0f;
++      wf[r * k + c] = v;
++      std::uint32_t bits;
++      std::memcpy(&bits, &v, sizeof(bits));
++      w[r * k + c] = static_cast<std::uint16_t>(bits >> 16);
++    }
++  auto* dw = Upload(w);
++  const hipk::DenseMatrix matrix{dw, true, n, k};
++  bool ok = true;
++  for (int rows : {38, 70}) {
++    std::vector<_Float16> x(rows * ldx, static_cast<_Float16>(500.0f));
++    for (int t = 0; t < rows; ++t)
++      for (int c = 0; c < k; ++c)
++        x[t * ldx + c] = static_cast<_Float16>(
++            ((t * 17 + c * 13) % 127 - 63) / 1024.0f +
++            (c % 3 == 0 ? 1.0f : 0.0f));
++    std::vector<float> dot(rows * n);
++    for (int t = 0; t < rows; ++t)
++      for (int r = 0; r < n; ++r) {
++        double sum = 0;
++        for (int c = 0; c < k; ++c)
++          sum += static_cast<double>(wf[r * k + c]) *
++                 static_cast<double>(x[t * ldx + c]);
++        dot[t * n + r] = static_cast<float>(sum);
++      }
++    auto* dx = Upload(x);
++    auto* dy = DevAlloc<float>(rows * ldy);
++    auto* dh = DevAlloc<_Float16>(rows * ldy);
++    const std::vector<float> init(rows * ldy, sentinel);
++    const std::vector<_Float16> init16(rows * ldy, static_cast<_Float16>(sentinel));
++    for (bool half : {false, true})
++      for (auto ep : {hipk::Epilogue::kStore, hipk::Epilogue::kAdd,
++                      hipk::Epilogue::kRelu2}) {
++        HIPC(hipMemcpy(dy, init.data(), init.size() * sizeof(float), hipMemcpyHostToDevice));
++        HIPC(hipMemcpy(dh, init16.data(), init16.size() * sizeof(_Float16), hipMemcpyHostToDevice));
++        hipk::ProjectBF16(nullptr, matrix, dx, ldx,
++            half ? static_cast<void*>(dh) : static_cast<void*>(dy), ldy,
++            rows, ep, true, true, half);
++        HIPC(hipGetLastError());
++        HIPC(hipDeviceSynchronize());
++        const auto f = Down(dy, rows * ldy);
++        const auto h = Down(dh, rows * ldy);
++        for (int t = 0; t < rows; ++t)
++          for (int r = 0; r < ldy; ++r) {
++            float expected = sentinel;
++            if (r < n) {
++              expected = dot[t * n + r];
++              if (ep == hipk::Epilogue::kAdd) expected += sentinel;
++              if (ep == hipk::Epilogue::kRelu2) {
++                const float a = std::max(0.0f, 16.0f * std::tanh(expected / 16.0f));
++                expected = a * a;
++              }
++            }
++            if (half) expected = static_cast<float>(static_cast<_Float16>(expected));
++            const float actual = half ? static_cast<float>(h[t * ldy + r]) : f[t * ldy + r];
++            const float tol = r >= n ? 0.0f :
++                (half ? std::max(0.000002f, std::abs(expected) * 0.001f) :
++                        std::max(0.00001f, std::abs(expected) * 0.00001f));
++            if (!std::isfinite(actual) || std::abs(actual - expected) > tol) {
++              std::fprintf(stderr, "BF16 mixed prefill mismatch: rows=%d t=%d r=%d ep=%d half=%d actual=%g expected=%g\n",
++                           rows, t, r, static_cast<int>(ep), half, actual, expected);
++              ok = false;
++              break;
++            }
++          }
++      }
++    HIPC(hipFree(dx));
++    HIPC(hipFree(dy));
++    HIPC(hipFree(dh));
++  }
++  HIPC(hipFree(dw));
++  std::printf("%s: BF16 mixed WMMA prefill (partial tiles, all epilogues)\n", ok ? "PASS" : "FAIL");
++  return ok;
++}
++
++int Bf16Projections() {
++  constexpr int k = 256, n = 8, rows = 3, ld = 12;
++  // Weights: exact BF16 +/- 1/8; inputs: exact F32/F16 1/16.
++  std::vector<std::uint16_t> w(n * k);
++  for (int r = 0; r < n; ++r)
++    for (int c = 0; c < k; ++c)
++      w[r * k + c] = r % 2 ? 0xbe00u : 0x3e00u;
++  std::vector<float> x(rows * k, 0.0625f);
++  std::vector<_Float16> x16(rows * k, static_cast<_Float16>(0.0625f));
++  auto* dw = Upload(w);
++  auto* dx = Upload(x);
++  auto* dx16 = Upload(x16);
++  auto* dy = DevAlloc<float>(rows * ld);
++  auto* dy16 = DevAlloc<_Float16>(rows * ld);
++  hipk::DenseMatrix m{dw, true, n, k};
++  bool ok = true;
++  std::vector<std::uint32_t> mantissa(n * k / 4), exponent(n * k / 8, 0u);
++  std::vector<std::uint8_t> bases(n, 124u);  // exponent of +/- 0.125
++  for (int r = 0; r < n; ++r) {
++    std::fill_n(mantissa.begin() + r * k / 4, k / 4,
++                r % 2 ? 0x80808080u : 0u);
++    if (r == 2 || r == 3) bases[r] = 255u;  // raw fallback stripes
++  }
++  auto* dm = Upload(mantissa);
++  auto* de = Upload(exponent);
++  auto* db = Upload(bases);
++  hipk::PackedBF16Matrix packed{m, dm, de, db};
++  for (auto ep : {hipk::Epilogue::kStore, hipk::Epilogue::kRelu2}) {
++    const std::vector<float> init(rows * ld, 0.5f);
++    const auto run = [&](const hipk::PackedBF16Matrix* p) {
++      HIPC(hipMemcpy(dy, init.data(), init.size() * sizeof(float), hipMemcpyHostToDevice));
++      hipk::ProjectBF16(nullptr, m, dx, k, dy, ld, rows, ep, false, false, false, p);
++      HIPC(hipGetLastError());
++      HIPC(hipDeviceSynchronize());
++      return Down(dy, rows * ld);
++    };
++    const auto ref = run(nullptr);
++    const auto got = run(&packed);
++    if (std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) != 0) {
++      std::fprintf(stderr, "BF16 packed projection mismatch ep=%d\n", static_cast<int>(ep));
++      ok = false;
++    }
++  }
++  HIPC(hipFree(dm)); HIPC(hipFree(de)); HIPC(hipFree(db));
++  for (bool prefill : {false, true})
++    for (bool xi : {false, true})
++      for (bool yi : {false, true})
++        for (auto ep : {hipk::Epilogue::kStore, hipk::Epilogue::kAdd,
++                        hipk::Epilogue::kRelu2}) {
++          const std::vector<float> init(rows * ld, 0.5f);
++          const std::vector<_Float16> init16(rows * ld,
++                                             static_cast<_Float16>(0.5f));
++          HIPC(hipMemcpy(dy, init.data(), init.size() * sizeof(float),
++                         hipMemcpyHostToDevice));
++          HIPC(hipMemcpy(dy16, init16.data(), init16.size() * sizeof(_Float16),
++                         hipMemcpyHostToDevice));
++          hipk::ProjectBF16(nullptr, m,
++              xi ? static_cast<const void*>(dx16) : dx, k,
++              yi ? static_cast<void*>(dy16) : dy, ld,
++              rows, ep, prefill, xi, yi);
++          HIPC(hipGetLastError());
++          HIPC(hipDeviceSynchronize());
++          const auto f = Down(dy, rows * ld);
++          const auto h = Down(dy16, rows * ld);
++          for (int t = 0; t < rows; ++t)
++            for (int r = 0; r < ld; ++r) {
++              float expected = 0.5f;
++              if (r < n) {
++                expected = r % 2 ? -2.0f : 2.0f;
++                if (ep == hipk::Epilogue::kAdd)
++                  expected += 0.5f;
++                if (ep == hipk::Epilogue::kRelu2) {
++                  const float a = std::max(0.0f, 16.0f * std::tanh(expected / 16.0f));
++                  expected = a * a;
++                }
++              }
++              if (yi)
++                expected = static_cast<float>(static_cast<_Float16>(expected));
++              const float actual = yi ? static_cast<float>(h[t * ld + r])
++                                      : f[t * ld + r];
++              if (!std::isfinite(actual) || std::abs(actual - expected) > 0.004f) {
++                std::fprintf(stderr, "BF16 projection mismatch: t=%d r=%d ep=%d prefill=%d x16=%d y16=%d actual=%g expected=%g\n",
++                             t, r, static_cast<int>(ep), prefill, xi, yi,
++                             actual, expected);
++                ok = false;
++              }
++            }
++        }
++  auto* ids = Upload(std::vector<std::int32_t>{0, 1, 7});
++  auto* emb = DevAlloc<float>(rows * 3 * k);
++  for (int copies : {1, 3}) {
++    hipk::EmbedBF16(nullptr, m, ids, rows, emb, copies);
++    HIPC(hipGetLastError());
++    HIPC(hipDeviceSynchronize());
++    const auto out = Down(emb, rows * copies * k);
++    for (int t = 0; t < rows; ++t)
++      for (int i = 0; i < copies * k; ++i)
++        if (out[t * copies * k + i] != (t == 0 ? 0.125f : -0.125f))
++          ok = false;
++  }
++  for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx),
++                  static_cast<void*>(dx16), static_cast<void*>(dy),
++                  static_cast<void*>(dy16), static_cast<void*>(ids),
++                  static_cast<void*>(emb)})
++    HIPC(hipFree(p));
++  ok = Bf16MixedPrefill() && ok;
++  std::printf("%s: native BF16 projections and embeddings\n", ok ? "PASS" : "FAIL");
++  return ok ? 0 : 1;
++}
++
++int Bf16Mtp() {
++  constexpr int k = 3072, n = 33, lanes = 2, m = 3, ld = 2 * k + 16;
++  constexpr int ldx = k + 16;
++  constexpr int words = hipk::kSignDims / 32;
++  constexpr float eps = 1e-5f;
++  const auto value = [](int r, int c) {
++    const float mag = ((r + c) % 2 == 0) ? 0.125f : 0.25f;
++    return (r + c / 3) % 2 == 0 ? mag : -mag;
++  };
++  std::vector<std::uint16_t> w(n * k);
++  for (int r = 0; r < n; ++r)
++    for (int c = 0; c < k; ++c) {
++      const float v = value(r, c);
++      std::uint32_t bits;
++      std::memcpy(&bits, &v, sizeof(bits));
++      w[r * k + c] = static_cast<std::uint16_t>(bits >> 16);
++    }
++  auto* dw = Upload(w);
++  const hipk::DenseMatrix matrix{dw, true, n, k};
++  auto* de = DevAlloc<float>(k);
++  std::vector<std::int32_t> dims(hipk::kSignDims);
++  for (int i = 0; i < hipk::kSignDims; ++i)
++    dims[i] = 2 * i;
++  auto* dd = Upload(dims);
++  auto* db = DevAlloc<std::uint32_t>(n * words);
++  auto* ds = DevAlloc<float>(n);
++  hipk::ColumnEnergy(nullptr, matrix, de);
++  hipk::BuildSignMatrix(nullptr, matrix, dd, db, ds);
++  HIPC(hipGetLastError());
++  HIPC(hipDeviceSynchronize());
++  const auto energy = Down(de, k);
++  const auto bits = Down(db, n * words);
++  const auto scale = Down(ds, n);
++  bool ok = true;
++  for (int c = 0; c < k; ++c) {
++    float expected = 0;
++    for (int r = 0; r < n; r += 16)
++      expected += value(r, c) * value(r, c);
++    ok = ok && energy[c] == expected;
++  }
++  for (int r = 0; r < n; ++r) {
++    float a = 0;
++    for (int word = 0; word < words; ++word) {
++      std::uint32_t expected = 0;
++      for (int i = 0; i < 32; ++i) {
++        const float v = value(r, dims[word * 32 + i]);
++        expected |= (v >= 0 ? 1u : 0u) << i;
++        a += std::abs(v);
++      }
++      ok = ok && bits[word * n + r] == expected;
++    }
++    ok = ok && scale[r] == a / hipk::kSignDims;
++  }
++  std::vector<float> x(lanes * ldx);
++  for (int t = 0; t < lanes; ++t)
++    for (int c = 0; c < ldx; ++c)
++      x[t * ldx + c] = ((c + 2 * t) % 7 - 3) * 0.0625f;
++  const std::vector<std::int32_t> picks{0, 17, 32, 3, 16, 1};
++  auto* dx = Upload(x);
++  auto* dp = Upload(picks);
++  auto* dy = DevAlloc<float>(lanes * m);
++  hipk::GatherGemvBF16Lanes(nullptr, matrix, dp, m, dx, ldx, lanes, dy);
++  HIPC(hipGetLastError());
++  HIPC(hipDeviceSynchronize());
++  const auto y = Down(dy, lanes * m);
++  for (int t = 0; t < lanes; ++t)
++    for (int j = 0; j < m; ++j) {
++      float expected = 0;
++      for (int c = 0; c < k; ++c)
++        expected += value(picks[t * m + j], c) * x[t * ldx + c];
++      ok = ok && std::isfinite(y[t * m + j]) &&
++           std::abs(y[t * m + j] - expected) < 1e-5f;
++    }
++  const std::vector<std::int32_t> ids{32, 1};
++  auto* di = Upload(ids);
++  std::vector<float> h(lanes * k), enorm(k), hnorm(k);
++  for (int c = 0; c < k; ++c) {
++    enorm[c] = 0.5f + (c % 5) * 0.125f;
++    hnorm[c] = 1.0f + (c % 3) * 0.125f;
++    for (int t = 0; t < lanes; ++t)
++      h[t * k + c] = (1 + (c + t) % 7) * 0.0625f;
++  }
++  auto* dh = Upload(h);
++  auto* den = Upload(enorm);
++  auto* dhn = Upload(hnorm);
++  auto* emb = DevAlloc<float>(lanes * k);
++  const std::vector<float> initial(lanes * ld, -99.0f);
++  auto* hid = Upload(initial);
++  hipk::MtpIds args{};
++  args.id[0] = ids[0]; args.id[1] = ids[1];
++  for (bool device_ids : {false, true}) {
++    HIPC(hipMemcpy(hid, initial.data(), initial.size() * sizeof(float),
++                   hipMemcpyHostToDevice));
++    hipk::MtpInputBF16(nullptr, matrix, device_ids ? di : nullptr, lanes,
++                       emb, dh, den, dhn, hid, ld, eps, args);
++    HIPC(hipGetLastError());
++    HIPC(hipDeviceSynchronize());
++    const auto out = Down(hid, lanes * ld);
++    const auto e = Down(emb, lanes * k);
++    for (int t = 0; t < lanes; ++t) {
++      double es = 0, hs = 0;
++      for (int c = 0; c < k; ++c) {
++        const float v = value(ids[t], c), hv = h[t * k + c];
++        es += v * v; hs += hv * hv;
++        ok = ok && e[t * k + c] == v;
++      }
++      for (int c = 0; c < k; ++c) {
++        const double ev = value(ids[t], c) * enorm[c] / std::sqrt(es / k + eps);
++        const double hv = h[t * k + c] * hnorm[c] / std::sqrt(hs / k + eps);
++        ok = ok && std::isfinite(out[t * ld + c]) &&
++             std::isfinite(out[t * ld + k + c]) &&
++             std::abs(out[t * ld + c] - ev) < 2e-5 &&
++             std::abs(out[t * ld + k + c] - hv) < 2e-5;
++      }
++      for (int c = 2 * k; c < ld; ++c)
++        ok = ok && out[t * ld + c] == -99.0f;
++    }
++  }
++  for (void* p : {static_cast<void*>(dw), static_cast<void*>(de),
++                  static_cast<void*>(dd), static_cast<void*>(db),
++                  static_cast<void*>(ds), static_cast<void*>(dx),
++                  static_cast<void*>(dp), static_cast<void*>(dy),
++                  static_cast<void*>(di), static_cast<void*>(dh),
++                  static_cast<void*>(den), static_cast<void*>(dhn),
++                  static_cast<void*>(emb), static_cast<void*>(hid)})
++    HIPC(hipFree(p));
++  std::printf("%s: native BF16 MTP input and draft head\n", ok ? "PASS" : "FAIL");
++  return ok ? 0 : 1;
++}
++
+ int Queues(int queues) {
+   // As in Engine::Load, the first two streams of the process.
+   hipStream_t main = nullptr, side = nullptr;
+@@ -292,6 +619,10 @@ int Queues(int queues) {
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
++  if (argc == 2 && std::string(argv[1]) == "--bf16")
++    return Bf16Projections();
++  if (argc == 2 && std::string(argv[1]) == "--bf16-mtp")
++    return Bf16Mtp();
+   if (argc == 3 && std::string(argv[1]) == "--queues")
+     return Queues(std::atoi(argv[2]));
+   const Experts up = Make(kFf, kLatent, false, 121, 21);
+diff --git a/src/models/nemochonk_nano/tests/nemochonk_waits_test.cpp b/src/models/nemochonk_nano/tests/nemochonk_waits_test.cpp
+index cc133c4301bd3f6b4b9ce94ed8aaf3aea9e2336c..8b44c2086230ffaadb992abde9a9203903e474de 100644
+--- a/src/models/nemochonk_nano/tests/nemochonk_waits_test.cpp
++++ b/src/models/nemochonk_nano/tests/nemochonk_waits_test.cpp
+@@ -263,6 +263,145 @@ void Gdp() {
+   });
+ }
+ 
++// Compare the opt-in BF16 mega launch with the established two-launch GPU
++// path, including the recurrent state, history and verification delta.
++void Bf16Gdp() {
++  constexpr int kGate = C::kGdpChannels, kAlpha = kGate + C::kGdpInner;
++  constexpr int kBeta = kAlpha + C::kGdpHeads, kProj = kBeta + C::kGdpBeta;
++  constexpr int kMax = 7;
++  constexpr std::size_t kState =
++      std::size_t{C::kGdpHeads} * C::kGdpValue * C::kGdpKey;
++  constexpr std::size_t kHist = std::size_t{3} * C::kGdpChannels;
++  const std::size_t count = std::size_t{kProj} * C::kEmbd;
++  auto* weights = Zeroed<std::uint16_t>(count);
++  {
++    // Random signs and mantissas, small finite exact BF16 values.
++    std::vector<std::uint16_t> h(count);
++    for (auto& v : h)
++      v = static_cast<std::uint16_t>(0x3c00u | (rng() & 0x807fu));
++    Check(hipMemcpy(weights, h.data(), count * 2, hipMemcpyHostToDevice));
++  }
++  const hipk::DenseMatrix w{weights, true, kProj, C::kEmbd};
++  const float* x = Random(std::size_t{kMax} * C::kEmbd, 0.5F);
++  const float* conv_w = Random(std::size_t{C::kGdpConv} * C::kGdpChannels, 0.5F);
++  const float* a = Random(C::kGdpHeads, 0.1F);
++  const float* bias = Random(C::kGdpHeads, 0.1F);
++  const float* norm = Random(C::kGdpInner, 1.0F);
++  const float* state0 = Random(kState, 0.1F);
++  const float* hist0 = Random(kHist, 0.5F);
++  const auto fb = hipk::GdpDecodeSyncBytes(), mb = hipk::GdpMegaSyncBytes();
++  auto* fs = Zeroed<unsigned>(fb / sizeof(unsigned));
++  auto* ms = Zeroed<unsigned>(mb / sizeof(unsigned));
++  struct Buffers {
++    float *proj, *conv, *beta, *g, *out, *delta, *state, *hist;
++  };
++  const auto make = [&] {
++    return Buffers{
++      Zeroed<float>(std::size_t{kMax} * kProj),
++      Zeroed<float>(std::size_t{kMax} * C::kGdpChannels),
++      Zeroed<float>(std::size_t{kMax} * C::kGdpBeta),
++      Zeroed<float>(std::size_t{kMax} * C::kGdpHeads),
++      Zeroed<float>(std::size_t{kMax} * C::kGdpInner),
++      Zeroed<float>(std::size_t{kMax} * hipk::kGdpLogDelta),
++      Zeroed<float>(kState), Zeroed<float>(kHist)};
++  };
++  auto ref = make(), got = make(), previous = make();
++  const auto reset = [&](const Buffers& b) {
++    Check(hipMemcpy(b.state, state0, kState * 4, hipMemcpyDeviceToDevice));
++    Check(hipMemcpy(b.hist, hist0, kHist * 4, hipMemcpyDeviceToDevice));
++    Check(hipMemset(fs, 0, fb));
++    Check(hipMemset(ms, 0, mb));
++    *word = 0;
++    bound.rounds = hipk::WaitBound{}.rounds;
++  };
++  const auto launch = [&](Buffers& b, int rows, bool log, int tree,
++                          hipk::GdpReplay replay, bool mega) {
++    reset(b);
++    float* delta = log ? b.delta : nullptr;
++    bool launched;
++    if (!mega) {
++      hipk::GemvDense(nullptr, w, x, C::kEmbd, b.proj, kProj, rows);
++      launched = hipk::GdpDecodeFused(
++          nullptr, b.proj, kProj, b.hist, conv_w, b.conv, C::kGdpChannels,
++          rows, tree, kAlpha, kBeta, a, bias, b.beta, b.g, b.state, b.out,
++          C::kGdpInner, b.proj + kGate, kProj, norm, 1e-5F, fs, replay,
++          delta, bound);
++    } else {
++      hipk::GdpMegaArgs A;
++      A.rows = rows; A.proj_bf16 = w; A.x = x; A.ldx = C::kEmbd;
++      A.proj = b.proj; A.ld_proj = kProj; A.hist = b.hist; A.replay = replay;
++      A.conv_w = conv_w; A.conv = b.conv; A.tree_mode = tree;
++      A.alpha_off = kAlpha; A.beta_off = kBeta; A.a = a; A.dt_bias = bias;
++      A.beta = b.beta; A.g = b.g; A.state = b.state; A.out = b.out;
++      A.ldo = C::kGdpInner; A.delta = delta; A.gate = b.proj + kGate;
++      A.ld_gate = kProj; A.norm = norm; A.eps = 1e-5F;
++      A.sync = ms; A.waits = bound;
++      launched = hipk::GdpLayerMega(nullptr, A) == hipk::GdpMegaRan::kMixer;
++    }
++    Check(hipGetLastError());
++    Check(hipStreamSynchronize(nullptr));
++    if (!launched || *word != 0) {
++      std::printf("BF16 GDP: launch failed rows=%d tree=%d mega=%d wait=%u\n",
++                  rows, tree, mega, *word);
++      ++failures;
++      return false;
++    }
++    return true;
++  };
++  const auto compare = [&](const char* name, const float* p, const float* q,
++                            std::size_t n, int rows, int tree) {
++    std::vector<float> h(n), j(n);
++    Check(hipMemcpy(h.data(), p, n * 4, hipMemcpyDeviceToHost));
++    Check(hipMemcpy(j.data(), q, n * 4, hipMemcpyDeviceToHost));
++    if (std::memcmp(h.data(), j.data(), n * 4) != 0) {
++      std::printf("BF16 GDP: %s differs (rows=%d tree=%d)\n", name, rows, tree);
++      ++failures;
++    }
++  };
++  const auto verify = [&](int rows, bool log, int tree, hipk::GdpReplay replay) {
++    if (!launch(ref, rows, log, tree, replay, false) ||
++        !launch(got, rows, log, tree, replay, true)) return;
++    const auto R = static_cast<std::size_t>(rows);
++    compare("proj", ref.proj, got.proj, R*kProj, rows, tree);
++    compare("conv", ref.conv, got.conv, R*C::kGdpChannels, rows, tree);
++    compare("beta", ref.beta, got.beta, R*C::kGdpBeta, rows, tree);
++    compare("g", ref.g, got.g, R*C::kGdpHeads, rows, tree);
++    compare("out", ref.out, got.out, R*C::kGdpInner, rows, tree);
++    compare("state", ref.state, got.state, kState, rows, tree);
++    compare("hist", ref.hist, got.hist, kHist, rows, tree);
++    if (log) compare("delta", ref.delta, got.delta, R*hipk::kGdpLogDelta, rows, tree);
++  };
++  for (int rows = 1; rows <= kMax; ++rows) {
++    verify(rows, false, 0, {});
++    if (rows > 1) verify(rows, true, 0, {});
++  }
++  verify(4, true, 1, {});
++  verify(4, true, 2, {});
++  // Replay two kept rows of a prior verification before the next decode.
++  if (launch(previous, 4, true, 0, {}, false)) {
++    hipk::GdpReplay replay;
++    replay.log = {previous.proj, previous.conv, previous.delta, previous.g};
++    replay.n = 2; replay.path = 0x10u;
++    verify(1, false, 0, replay);
++    verify(4, true, 1, replay);
++  }
++  // Exercise timeout recovery with this new kernel as well.
++  reset(got);
++  Case("BF16 one-launch GDP waits", {{got.out, 2u*C::kGdpInner}},
++       {{got.state, kState}, {got.hist, kHist}}, ms, mb, [&] {
++    hipk::GdpMegaArgs A;
++    A.rows = 2; A.proj_bf16 = w; A.x = x; A.ldx = C::kEmbd;
++    A.proj = got.proj; A.ld_proj = kProj; A.hist = got.hist;
++    A.conv_w = conv_w; A.conv = got.conv; A.alpha_off = kAlpha;
++    A.beta_off = kBeta; A.a = a; A.dt_bias = bias; A.beta = got.beta;
++    A.g = got.g; A.state = got.state; A.out = got.out; A.ldo = C::kGdpInner;
++    A.gate = got.proj + kGate; A.ld_gate = kProj; A.norm = norm; A.eps = 1e-5F;
++    A.sync = ms; A.waits = bound;
++    return hipk::GdpLayerMega(nullptr, A) == hipk::GdpMegaRan::kMixer;
++  });
++  std::puts("BF16 GDP: projection, recurrent state, verification and replay compared");
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -271,6 +410,7 @@ int main() {
+                                 0));
+   Attention();
+   Gdp();
++  Bf16Gdp();
+   if (failures > 0) {
+     std::printf("%d failures\n", failures);
+     return 1;
